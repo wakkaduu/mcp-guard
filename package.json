@@ -16,9 +16,11 @@
     "build": "npm run build --workspace=@mcp-guard/core && npm run build --workspace=@mcp-guard/cli && npm run build --workspace=@mcp-guard/web && npm run build --workspace=@mcp-guard/server",
     "start": "npm run start --workspace=@mcp-guard/server",
     "typecheck": "npm run build --workspace=@mcp-guard/core && npm run typecheck --workspace=@mcp-guard/cli && npm run typecheck --workspace=@mcp-guard/server && npm run typecheck --workspace=@mcp-guard/web",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:e2e": "playwright test"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.0",
     "@types/node": "^22.15.3",
     "typescript": "^5.8.3",
     "vitest": "^3.1.3"
