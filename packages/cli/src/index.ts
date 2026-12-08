@@ -34,15 +34,16 @@ Usage:
 
 Commands:
   lock      Generate or update mcp-lock.json v1 from a tools/list payload or tool array
-  verify    Verify live server tools against mcp-lock.json (exit 0 clean, exit 2 BLOCK/mutation)
-  scan      Run full Layer 1 inspection on tools/list or tools/call JSON (exit 0 ALLOW/WARN, exit 2 BLOCK)
+  verify    Verify live server tools against mcp-lock.json
+  scan      Run full Layer 1 inspection on tools/list or tools/call JSON (honors --lock for both)
   wrap      Wrap an MCP stdio/HTTP server with the live proxy (Gate 2)
 
 Options:
   -s, --server <id>       MCP server identifier
   -o, --out <path>        Output lockfile path for 'lock' (default: mcp-lock.json)
-  -l, --lock <path>       Input lockfile path for 'verify' or 'scan' (default: mcp-lock.json for verify)
-  -m, --mode <mode>       Enforcement mode: 'enforce' (default) or 'audit'
+  -l, --lock <path>       Input lockfile path for 'verify' or 'scan' (flags unpinned tools/call too)
+  -m, --mode <mode>       'enforce' (default: exits 2 on BLOCK/mutation, 0 on ALLOW/WARN)
+                          or 'audit' (downgrades blocks to WARN and exits 0)
       --json              Emit structured JSON output
   -h, --help              Show this help message
   -v, --version           Show version number
@@ -72,11 +73,14 @@ const BareToolCallParamsSchema = z.object({
   arguments: z.record(z.unknown()).optional(),
 });
 
+/**
+ * Validates MCP JSON payloads with Zod while returning the raw parsed JSON objects
+ * so own `__proto__` keys from `JSON.parse()` are preserved rather than stripped during cloning.
+ */
 function parseInputPayload(rawValue: unknown): ParsedPayload {
   // 1. Plain McpTool[]
-  const asArray = ToolsArraySchema.safeParse(rawValue);
-  if (asArray.success) {
-    return { kind: 'tools_list', tools: asArray.data };
+  if (Array.isArray(rawValue) && ToolsArraySchema.safeParse(rawValue).success) {
+    return { kind: 'tools_list', tools: rawValue as McpTool[] };
   }
 
   if (typeof rawValue !== 'object' || rawValue === null) {
@@ -87,55 +91,42 @@ function parseInputPayload(rawValue: unknown): ParsedPayload {
 
   // 2. JSON-RPC 2.0 tools/call request envelope
   if (obj['method'] === 'tools/call') {
-    const asCallReq = ToolsCallRequestSchema.safeParse(obj);
-    if (asCallReq.success) {
-      return { kind: 'tool_call', toolCall: asCallReq.data };
+    if (ToolsCallRequestSchema.safeParse(obj).success) {
+      return { kind: 'tool_call', toolCall: obj as unknown as ToolCallInput };
     }
-    const asParams = BareToolCallParamsSchema.safeParse(obj['params']);
-    if (asParams.success) {
-      return { kind: 'tool_call', toolCall: asParams.data };
+    if (BareToolCallParamsSchema.safeParse(obj['params']).success) {
+      return { kind: 'tool_call', toolCall: obj['params'] as ToolCallInput };
     }
   }
 
   // 3. JSON-RPC 2.0 tools/list response envelope: { jsonrpc: "2.0", id, result: { tools: [...] } }
   if (typeof obj['result'] === 'object' && obj['result'] !== null) {
     const resultObj = obj['result'] as Record<string, unknown>;
-    const nestedTools = ToolsArraySchema.safeParse(resultObj['tools']);
-    if (nestedTools.success) {
-      return { kind: 'tools_list', tools: nestedTools.data };
+    if (Array.isArray(resultObj['tools']) && ToolsArraySchema.safeParse(resultObj['tools']).success) {
+      return { kind: 'tools_list', tools: resultObj['tools'] as McpTool[] };
     }
   }
 
   // 4. ToolsListResult object: { tools: [...] }
-  if ('tools' in obj) {
-    const directTools = ToolsArraySchema.safeParse(obj['tools']);
-    if (directTools.success) {
-      return { kind: 'tools_list', tools: directTools.data };
-    }
+  if ('tools' in obj && Array.isArray(obj['tools']) && ToolsArraySchema.safeParse(obj['tools']).success) {
+    return { kind: 'tools_list', tools: obj['tools'] as McpTool[] };
   }
 
   // 5. Multi-server registry object: { servers: { serverA: [...], serverB: [...] } }
   if ('servers' in obj && !('lockfileVersion' in obj)) {
-    const multi = MultiServerRegistrySchema.safeParse(obj);
-    if (multi.success) {
-      return { kind: 'multi_server', servers: multi.data.servers };
+    if (MultiServerRegistrySchema.safeParse(obj).success) {
+      return { kind: 'multi_server', servers: obj['servers'] as Record<string, McpTool[]> };
     }
   }
 
   // 6. Single McpTool object (has inputSchema)
-  if ('inputSchema' in obj) {
-    const singleTool = McpToolSchema.safeParse(obj);
-    if (singleTool.success) {
-      return { kind: 'tools_list', tools: [singleTool.data] };
-    }
+  if ('inputSchema' in obj && McpToolSchema.safeParse(obj).success) {
+    return { kind: 'tools_list', tools: [obj as McpTool] };
   }
 
   // 7. Bare tools/call params object: { name: "...", arguments: { ... } }
-  if ('name' in obj && !('inputSchema' in obj)) {
-    const bareCall = BareToolCallParamsSchema.safeParse(obj);
-    if (bareCall.success) {
-      return { kind: 'tool_call', toolCall: bareCall.data };
-    }
+  if ('name' in obj && !('inputSchema' in obj) && BareToolCallParamsSchema.safeParse(obj).success) {
+    return { kind: 'tool_call', toolCall: obj as unknown as ToolCallInput };
   }
 
   throw new Error(
@@ -388,9 +379,12 @@ export function runCli(argv: string[], io: CliIo = DEFAULT_IO): number {
         } else {
           const start = performance.now();
           const allFindings: SecurityFinding[] = [];
-          for (const [srvId, srvTools] of Object.entries(payload.servers)) {
-            const singleResult = engine.inspectToolsList(srvId, srvTools, { mode });
-            allFindings.push(...singleResult.findings);
+          for (const srvId of Object.keys(payload.servers)) {
+            const srvTools = payload.servers[srvId];
+            if (srvTools !== undefined) {
+              const singleResult = engine.inspectToolsList(srvId, srvTools, { mode });
+              allFindings.push(...singleResult.findings);
+            }
           }
           allFindings.push(...scanCrossServerShadowing(payload.servers));
           const durationMs = Math.round((performance.now() - start) * 1000) / 1000;

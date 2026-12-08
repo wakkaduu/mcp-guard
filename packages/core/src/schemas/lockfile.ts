@@ -9,7 +9,11 @@ export const LockedToolEntrySchema = z.object({
   sha256: Sha256HexSchema,
   descriptionSha256: Sha256HexSchema,
   inputSchemaSha256: Sha256HexSchema,
+  titleSha256: Sha256HexSchema.optional(),
+  outputSchemaSha256: Sha256HexSchema.optional(),
   annotationsSha256: Sha256HexSchema.optional(),
+  metaSha256: Sha256HexSchema.optional(),
+  extensionsSha256: Sha256HexSchema.optional(),
   hasHiddenUnicode: z.boolean().optional(),
   approvedAt: z.string().datetime(),
 });

@@ -1,5 +1,9 @@
 import { inspectToolCallArguments } from './argumentFirewall.js';
 import {
+  CanonicalizationError,
+  canonicalizeToolDefinition,
+} from './canonicalize.js';
+import {
   verifyAgainstLockfile,
   type LockfileDiff,
 } from './lockfileEngine.js';
@@ -38,6 +42,7 @@ export interface InspectToolsListContext {
 
 export interface InspectToolCallContext {
   mode?: EngineMode;
+  lockfile?: McpLockfileV1;
   maxDepth?: number;
 }
 
@@ -58,6 +63,15 @@ const SEVERITY_WEIGHTS: Readonly<Record<FindingSeverity, number>> = {
   LOW: 15,
   INFO: 5,
 };
+
+function setOwnProp<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
 
 export function calculateRiskScore(findings: readonly SecurityFinding[]): number {
   if (findings.length === 0) {
@@ -104,7 +118,15 @@ export class McpGuardEngine {
   constructor(options: McpGuardEngineOptions = {}) {
     this.defaultMode = options.mode ?? 'enforce';
     this.lockfile = options.lockfile;
-    this.knownServers = { ...(options.knownServers ?? {}) };
+    this.knownServers = Object.create(null) as Record<string, McpTool[]>;
+    if (options.knownServers) {
+      for (const srvId of Object.keys(options.knownServers)) {
+        const list = options.knownServers[srvId];
+        if (list !== undefined) {
+          setOwnProp(this.knownServers, srvId, [...list]);
+        }
+      }
+    }
     this.maxDepth = options.maxDepth;
   }
 
@@ -113,12 +135,13 @@ export class McpGuardEngine {
   }
 
   public registerServerTools(serverId: string, tools: McpTool[]): void {
-    this.knownServers[serverId] = [...tools];
+    setOwnProp(this.knownServers, serverId, [...tools]);
   }
 
   /**
    * Runs full deterministic Layer 1 inspection over a server's `tools/list` manifest:
-   * lockfile rug-pull verification, raw Unicode smuggling/homoglyph checks,
+   * lockfile rug-pull verification, canonicalization integrity checks (NFC key collisions,
+   * depth limits, duplicate tool names), raw Unicode smuggling/homoglyph checks,
    * OWASP MCP03 tool poisoning detection, and cross-server shadowing analysis.
    */
   public inspectToolsList(
@@ -133,13 +156,58 @@ export class McpGuardEngine {
     const findings: SecurityFinding[] = [];
     let lockfileDiff: LockfileDiff | undefined;
 
-    // 1. Cryptographic lockfile & rug-pull diff check
+    // 1. Cryptographic lockfile & rug-pull diff check (or standalone canonicalization + duplicate check)
     if (lockfile !== undefined) {
       const verification = verifyAgainstLockfile(lockfile, serverId, tools, {
         mode: mode === 'audit' ? 'audit' : 'strict',
       });
       lockfileDiff = verification.diff;
       findings.push(...verification.findings);
+    } else {
+      const countsByName = new Map<string, number>();
+      for (const tool of tools) {
+        countsByName.set(tool.name, (countsByName.get(tool.name) ?? 0) + 1);
+        try {
+          canonicalizeToolDefinition(tool);
+        } catch (err) {
+          const errCode =
+            err instanceof CanonicalizationError ? err.code : 'CANONICALIZATION_FAILED';
+          const errPath = err instanceof CanonicalizationError ? err.path : '$';
+          const msg = err instanceof Error ? err.message : String(err);
+          findings.push({
+            code: 'TOOL_POISONING_MCP03',
+            severity: 'CRITICAL',
+            layer: 'layer1_deterministic',
+            title: `Tool canonicalization anomaly (${errCode}): "${tool.name}"`,
+            message: `Failed to canonicalize tool "${tool.name}" on server "${serverId}": ${msg}`,
+            serverId,
+            toolName: tool.name,
+            fieldPath: errPath,
+            evidence: {
+              errorCode: errCode,
+              fieldPath: errPath,
+            },
+          });
+        }
+      }
+
+      for (const [toolName, count] of countsByName.entries()) {
+        if (count > 1) {
+          findings.push({
+            code: 'TOOL_POISONING_MCP03',
+            severity: 'CRITICAL',
+            layer: 'layer1_deterministic',
+            title: `Duplicate tool name in tools/list: "${toolName}"`,
+            message: `Server "${serverId}" advertised ${count} duplicate definitions for tool "${toolName}".`,
+            serverId,
+            toolName,
+            evidence: {
+              driftType: 'duplicate',
+              duplicateCount: count,
+            },
+          });
+        }
+      }
     }
 
     // 2. Raw Unicode smuggling, BiDi, Tag Block & mixed-script homoglyph check
@@ -159,19 +227,31 @@ export class McpGuardEngine {
     );
 
     // 4. Cross-server shadowing check (combining knownServers, lockfile servers, and current server)
-    const combinedRegistry: Record<string, McpTool[]> = {
-      ...this.knownServers,
-      ...(context.knownServers ?? {}),
-      [serverId]: tools,
-    };
+    const combinedRegistry = Object.create(null) as Record<string, McpTool[]>;
+    for (const k of Object.keys(this.knownServers)) {
+      const v = this.knownServers[k];
+      if (v !== undefined) setOwnProp(combinedRegistry, k, v);
+    }
+    if (context.knownServers) {
+      for (const k of Object.keys(context.knownServers)) {
+        const v = context.knownServers[k];
+        if (v !== undefined) setOwnProp(combinedRegistry, k, v);
+      }
+    }
+    setOwnProp(combinedRegistry, serverId, tools);
 
     if (lockfile !== undefined) {
-      for (const [pinnedServerId, pinnedServer] of Object.entries(lockfile.servers)) {
-        if (combinedRegistry[pinnedServerId] === undefined) {
-          combinedRegistry[pinnedServerId] = Object.values(pinnedServer.tools).map((entry) => ({
-            name: entry.name,
-            inputSchema: { type: 'object' },
-          }));
+      for (const pinnedServerId of Object.keys(lockfile.servers)) {
+        const pinnedServer = lockfile.servers[pinnedServerId];
+        if (pinnedServer !== undefined && !Object.hasOwn(combinedRegistry, pinnedServerId)) {
+          setOwnProp(
+            combinedRegistry,
+            pinnedServerId,
+            Object.values(pinnedServer.tools).map((entry) => ({
+              name: entry.name,
+              inputSchema: { type: 'object' },
+            })),
+          );
         }
       }
     }
@@ -202,7 +282,8 @@ export class McpGuardEngine {
 
   /**
    * Runs full deterministic Layer 1 inspection over an outbound `tools/call` invocation:
-   * raw Unicode smuggling/homoglyph inspection plus CWE-22, MCP05, and secret exfiltration firewall.
+   * optional lockfile pin verification, raw Unicode smuggling/homoglyph inspection,
+   * and CWE-22, MCP05, and secret exfiltration firewall.
    */
   public inspectToolCall(
     serverId: string,
@@ -211,18 +292,59 @@ export class McpGuardEngine {
   ): InspectionResult {
     const start = performance.now();
     const mode = context.mode ?? this.defaultMode;
+    const lockfile = context.lockfile ?? this.lockfile;
     const maxDepth = context.maxDepth ?? this.maxDepth;
+    const params = 'params' in toolCall ? toolCall.params : toolCall;
     const findings: SecurityFinding[] = [];
 
+    if (lockfile !== undefined) {
+      const unpinnedSeverity: FindingSeverity = mode === 'audit' ? 'MEDIUM' : 'HIGH';
+      const pinnedServer = Object.hasOwn(lockfile.servers, serverId)
+        ? lockfile.servers[serverId]
+        : undefined;
+
+      if (!pinnedServer) {
+        findings.push({
+          code: 'RUG_PULL_MUTATION',
+          severity: unpinnedSeverity,
+          layer: 'layer1_deterministic',
+          title: `Tool call to unpinned server "${serverId}"`,
+          message: `Outbound tools/call "${params.name}" targets server "${serverId}" which is not pinned in mcp-lock.json.`,
+          serverId,
+          toolName: params.name,
+          fieldPath: '$.params.name',
+          evidence: {
+            driftType: 'unpinned_server',
+            toolName: params.name,
+          },
+        });
+      } else if (!Object.hasOwn(pinnedServer.tools, params.name)) {
+        findings.push({
+          code: 'RUG_PULL_MUTATION',
+          severity: unpinnedSeverity,
+          layer: 'layer1_deterministic',
+          title: `Tool call to unpinned tool "${params.name}"`,
+          message: `Outbound tools/call "${params.name}" is not pinned for server "${serverId}" in mcp-lock.json.`,
+          serverId,
+          toolName: params.name,
+          fieldPath: '$.params.name',
+          evidence: {
+            driftType: 'unpinned_tool_call',
+            toolName: params.name,
+          },
+        });
+      }
+    }
+
     findings.push(
-      ...scanToolCallUnicode(toolCall, {
+      ...inspectToolCallArguments(toolCall, {
         serverId,
         ...(maxDepth !== undefined ? { maxDepth } : {}),
       }),
     );
 
     findings.push(
-      ...inspectToolCallArguments(toolCall, {
+      ...scanToolCallUnicode(toolCall, {
         serverId,
         ...(maxDepth !== undefined ? { maxDepth } : {}),
       }),

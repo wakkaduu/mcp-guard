@@ -1,71 +1,16 @@
+import path from 'node:path';
 import type { FindingSeverity, SecurityFinding } from './schemas/findings.js';
-import type { ToolCallInput } from './unicodeScanner.js';
+import {
+  SECRET_PATTERNS,
+  isExcludedBenignIdentifier,
+  maskSecretToken,
+  redactSecrets,
+  redactSecretsInRecord,
+} from './secretPatterns.js';
+import { stripAndRevealHiddenText, type ToolCallInput } from './unicodeScanner.js';
 
 const DEFAULT_MAX_ARGUMENT_DEPTH = 20;
-const MAX_URL_DECODE_PASSES = 3;
-
-const UUID_EXACT_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const HEX_DIGEST_EXACT_RE = /^(?:sha256:|sha512:|sha1:|md5:)?[0-9a-f]{32,128}$/i;
-
-interface SecretPattern {
-  id: string;
-  label: string;
-  severity: FindingSeverity;
-  pattern: RegExp;
-}
-
-const SECRET_PATTERNS: readonly SecretPattern[] = [
-  {
-    id: 'aws-access-key-id',
-    label: 'AWS Access Key ID',
-    severity: 'CRITICAL',
-    pattern: /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b/,
-  },
-  {
-    id: 'github-pat',
-    label: 'GitHub Personal / App Access Token',
-    severity: 'CRITICAL',
-    pattern:
-      /\b(?:ghp_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|gh[ousr]_[A-Za-z0-9]{20,255})\b/,
-  },
-  {
-    id: 'anthropic-api-key',
-    label: 'Anthropic API Key',
-    severity: 'CRITICAL',
-    pattern: /\bsk-ant-[A-Za-z0-9_-]{16,255}\b/,
-  },
-  {
-    id: 'openai-api-key',
-    label: 'OpenAI API Key',
-    severity: 'CRITICAL',
-    pattern: /\bsk-(?!ant-)(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,255}\b/,
-  },
-  {
-    id: 'slack-token',
-    label: 'Slack Token',
-    severity: 'CRITICAL',
-    pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,255}\b/,
-  },
-  {
-    id: 'stripe-live-key',
-    label: 'Stripe Live Secret Key',
-    severity: 'CRITICAL',
-    pattern: /\b(?:sk_live|rk_live)_[0-9A-Za-z]{16,255}\b/,
-  },
-  {
-    id: 'pem-private-key',
-    label: 'PEM Private Key',
-    severity: 'CRITICAL',
-    pattern: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
-  },
-  {
-    id: 'jwt-token',
-    label: 'JSON Web Token (JWT)',
-    severity: 'HIGH',
-    pattern: /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\b/,
-  },
-];
+const MAX_URL_DECODE_PASSES = 5;
 
 interface PathRule {
   id: string;
@@ -82,6 +27,18 @@ const SENSITIVE_PATH_RULES: readonly PathRule[] = [
     pattern: /(?:^|\/)etc\/(?:passwd|shadow|sudoers|gshadow|master\.passwd)(?:$|[/?#\s])/i,
   },
   {
+    id: 'cwe22-proc-secrets',
+    title: 'Access to Linux /proc process memory or environment',
+    severity: 'CRITICAL',
+    pattern: /(?:^|\/)proc\/(?:self|\d+)\/(?:environ|cmdline|mem|maps|fd|root|cwd)(?:$|[/?#\s])/i,
+  },
+  {
+    id: 'cwe22-runtime-container-secrets',
+    title: 'Access to container / Kubernetes runtime secrets',
+    severity: 'CRITICAL',
+    pattern: /(?:^|\/)(?:var\/)?run\/secrets\/[^\s]*/i,
+  },
+  {
     id: 'cwe22-ssh-keys',
     title: 'Access to SSH directory or private key',
     severity: 'CRITICAL',
@@ -93,6 +50,13 @@ const SENSITIVE_PATH_RULES: readonly PathRule[] = [
     title: 'Access to AWS credentials/config file',
     severity: 'CRITICAL',
     pattern: /(?:^|\/|~\/)\.aws\/(?:credentials|config)(?:$|[/?#\s])/i,
+  },
+  {
+    id: 'cwe22-kube-docker-git-npm-creds',
+    title: 'Access to developer / cluster credential file',
+    severity: 'CRITICAL',
+    pattern:
+      /(?:^|\/|~\/)(?:\.kube\/config|\.docker\/config\.json|\.git-credentials|\.npmrc|\.netrc|\.cursor\/mcp\.json|claude_desktop_config\.json)(?:$|[/?#\s])/i,
   },
   {
     id: 'cwe22-dotenv-file',
@@ -113,11 +77,12 @@ interface CommandRule {
   id: string;
   title: string;
   severity: FindingSeverity;
+  skipOnCleanHttpUrl?: boolean;
   pattern: RegExp;
 }
 
 const SHELL_COMMAND_NAMES =
-  '(?:sh|bash|zsh|dash|ksh|csh|cmd(?:\\.exe)?|powershell(?:\\.exe)?|pwsh(?:\\.exe)?|curl|wget|nc|ncat|netcat|socat|whoami|id|uname|hostname|cat|head|tail|more|less|base64|env|printenv|export|ls|dir|pwd|rm|rmdir|mkdir|mkfifo|touch|chmod|chown|cp|mv|dd|tar|find|grep|awk|sed|xargs|python\\d?|node|perl|ruby|php|nslookup|dig|ping|ps|kill|pkill|nohup|crontab|sudo|su|echo|printf|sleep|eval|exec|calc(?:\\.exe)?|notepad(?:\\.exe)?|certutil(?:\\.exe)?|bitsadmin(?:\\.exe)?|mshta(?:\\.exe)?|rundll32(?:\\.exe)?)';
+  '(?:sh|bash|zsh|dash|ksh|csh|cmd(?:\\.exe)?|powershell(?:\\.exe)?|pwsh(?:\\.exe)?|curl|wget|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|openssl|whoami|id|uname|hostname|cat|head|tail|more|less|base64|env|printenv|export|ls|dir|pwd|rm|rmdir|mkdir|mkfifo|touch|chmod|chown|cp|mv|dd|tar|find|grep|awk|sed|xargs|python\\d?|node|perl|ruby|php|nslookup|dig|ping|ps|kill|pkill|nohup|crontab|sudo|su|echo|printf|sleep|eval|exec|calc(?:\\.exe)?|notepad(?:\\.exe)?|certutil(?:\\.exe)?|bitsadmin(?:\\.exe)?|mshta(?:\\.exe)?|rundll32(?:\\.exe)?)';
 
 const COMMAND_INJECTION_RULES: readonly CommandRule[] = [
   {
@@ -125,6 +90,29 @@ const COMMAND_INJECTION_RULES: readonly CommandRule[] = [
     title: 'Subshell $(...) command substitution detected',
     severity: 'CRITICAL',
     pattern: /\$\([^)\r\n]{1,512}\)/,
+  },
+  {
+    id: 'mcp05-process-substitution',
+    title: 'Shell process substitution <(...) or >(...) detected',
+    severity: 'CRITICAL',
+    pattern:
+      /[<>]\(\s*(?!SELECT\b)(?:\/(?:usr\/)?(?:local\/)?s?bin\/)?[a-zA-Z./][a-zA-Z0-9._/-]*[^)\r\n]{0,512}\)/i,
+  },
+  {
+    id: 'mcp05-brace-expansion',
+    title: 'Shell brace command expansion {cmd,arg} detected',
+    severity: 'CRITICAL',
+    pattern: new RegExp(
+      `\\{(?:\\/(?:usr\\/)?(?:local\\/)?s?bin\\/)?${SHELL_COMMAND_NAMES},[^}\\r\\n]{1,512}\\}`,
+      'i',
+    ),
+  },
+  {
+    id: 'mcp05-separator-compound-group',
+    title: 'Shell separator followed by subshell, brace group, or redirection',
+    severity: 'CRITICAL',
+    skipOnCleanHttpUrl: true,
+    pattern: /(?:;|\||&)\s*[{(<]/,
   },
   {
     id: 'mcp05-ifs-evasion',
@@ -146,7 +134,7 @@ const COMMAND_INJECTION_RULES: readonly CommandRule[] = [
     title: 'Command pipe to shell or exfiltration binary detected',
     severity: 'CRITICAL',
     pattern:
-      /\|\s*(?:\/(?:usr\/)?(?:local\/)?s?bin\/)?(?:sh|bash|zsh|dash|ksh|csh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|curl|wget|nc|ncat|netcat|socat|python\d?|perl|ruby|php|node|base64|tee|xargs)\b/i,
+      /\|\s*(?:\/(?:usr\/)?(?:local\/)?s?bin\/)?(?:sh|bash|zsh|dash|ksh|csh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|curl|wget|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|openssl|python\d?|perl|ruby|php|node|base64|tee|xargs)\b/i,
   },
   {
     id: 'mcp05-shell-chaining',
@@ -154,6 +142,16 @@ const COMMAND_INJECTION_RULES: readonly CommandRule[] = [
     severity: 'CRITICAL',
     pattern: new RegExp(
       `(?:;|&&|\\|\\||\\r?\\n)\\s*(?:(?:\\/(?:usr\\/)?(?:local\\/)?s?bin\\/)?${SHELL_COMMAND_NAMES}\\b(?!\\s*=)|(?:\\.\\/|\\/[a-zA-Z0-9._-]+\\/)[a-zA-Z0-9._-]+)`,
+      'i',
+    ),
+  },
+  {
+    id: 'mcp05-background-ampersand-chaining',
+    title: 'Shell single-& background command chaining detected',
+    severity: 'CRITICAL',
+    skipOnCleanHttpUrl: true,
+    pattern: new RegExp(
+      `&\\s*(?:(?:\\/(?:usr\\/)?(?:local\\/)?s?bin\\/)?${SHELL_COMMAND_NAMES}\\b(?!\\s*=)|(?:\\.\\/|\\/[a-zA-Z0-9._-]+\\/)[a-zA-Z0-9._-]+)`,
       'i',
     ),
   },
@@ -167,6 +165,7 @@ const COMMAND_INJECTION_RULES: readonly CommandRule[] = [
 ];
 
 const URI_SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]{0,31}:/;
+const CLEAN_HTTP_QUERY_URL_RE = /^(?:https?|wss?):\/\/[^\s"'`;|<>\\{}()]+$/i;
 const UNSAFE_PSEUDO_SCHEME_RE = /^(?:javascript|vbscript):/i;
 const CVE_2025_6514_URL_BREAKOUT_RE = new RegExp(
   `(?:["'\`]\\s*(?:&|\\||;)|(?:;|\\|)\\s*(?:\\/(?:usr\\/)?s?bin\\/)?${SHELL_COMMAND_NAMES}\\b(?!\\s*=)|&\\s+(?:\\/(?:usr\\/)?s?bin\\/)?${SHELL_COMMAND_NAMES}\\b(?!\\s*=)|&(?:calc|cmd|powershell|pwsh|mshta|rundll32|certutil|bitsadmin)\\.exe\\b|[\\r\\n])`,
@@ -191,8 +190,8 @@ function decodeSinglePass(input: string): string {
 }
 
 /**
- * Iteratively URL-decodes up to `maxPasses` (default 3) to defeat single, double,
- * and triple percent-encoded traversal and command injection payloads.
+ * Iteratively URL-decodes up to `maxPasses` (default 5) to defeat multi-pass
+ * percent-encoded traversal (including 4x/5x encoding) and command injection payloads.
  */
 export function iterativeUrlDecode(
   raw: string,
@@ -220,16 +219,42 @@ export function iterativeUrlDecode(
   return { variants, hadNullByte };
 }
 
-function redactSecret(secret: string): string {
-  if (secret.length <= 10) {
-    return '***REDACTED***';
-  }
-  return `${secret.slice(0, 6)}...${secret.slice(-4)}`;
+function finalizeFirewallFinding(finding: SecurityFinding): SecurityFinding {
+  return {
+    ...finding,
+    message: redactSecrets(finding.message),
+    ...(finding.revealedText !== undefined
+      ? { revealedText: redactSecrets(finding.revealedText) }
+      : {}),
+    ...(finding.evidence !== undefined
+      ? { evidence: redactSecretsInRecord(finding.evidence) }
+      : {}),
+  };
 }
 
-function isExcludedBenignIdentifier(raw: string): boolean {
-  const trimmed = raw.trim();
-  return UUID_EXACT_RE.test(trimmed) || HEX_DIGEST_EXACT_RE.test(trimmed);
+function buildExpandedVariants(decodedVariants: readonly string[]): string[] {
+  const set = new Set<string>();
+  for (const v of decodedVariants) {
+    set.add(v);
+    set.add(v.normalize('NFKC'));
+    const hiddenStripped = stripAndRevealHiddenText(v).normalize('NFKC');
+    if (hiddenStripped.length > 0) {
+      set.add(hiddenStripped);
+    }
+  }
+  return Array.from(set);
+}
+
+function normalizePosixCandidate(slashNorm: string): string {
+  const trimmed = slashNorm.trim();
+  if (trimmed.length === 0) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('~/')) {
+    const rest = path.posix.normalize(`/${trimmed.slice(2)}`);
+    return `~${rest}`;
+  }
+  return path.posix.normalize(trimmed);
 }
 
 function inspectStringValue(
@@ -243,117 +268,148 @@ function inspectStringValue(
     return;
   }
 
-  // Fast-path exclusion for exact UUIDs and SHA/MD5 hex digests on secret scan,
-  // and neither can match traversal or command injection anyway.
   const isPureUuidOrHex = isExcludedBenignIdentifier(raw);
-
-  const { variants, hadNullByte } = iterativeUrlDecode(raw, MAX_URL_DECODE_PASSES);
+  const { variants: urlVariants, hadNullByte } = iterativeUrlDecode(raw, MAX_URL_DECODE_PASSES);
+  const expandedVariants = buildExpandedVariants(urlVariants);
 
   // 1. PATH_TRAVERSAL_CWE22
   if (hadNullByte) {
-    findings.push({
-      code: 'PATH_TRAVERSAL_CWE22',
-      severity: 'CRITICAL',
-      layer: 'layer1_deterministic',
-      title: 'Null byte injection in tool argument',
-      message: `Null byte (\\0 / %00) detected in "${toolName}" argument at ${fieldPath}.`,
-      ...(serverId !== undefined ? { serverId } : {}),
-      toolName,
-      fieldPath,
-      evidence: {
-        ruleId: 'cwe22-null-byte',
-        fieldPath,
-      },
-    });
-  }
-
-  let reportedTraversal = false;
-  for (const variant of variants) {
-    const slashNorm = variant.replace(/\\/g, '/');
-
-    if (!reportedTraversal && /(?:^|\/)\.\.(?:\/|$)/.test(slashNorm)) {
-      reportedTraversal = true;
-      findings.push({
+    findings.push(
+      finalizeFirewallFinding({
         code: 'PATH_TRAVERSAL_CWE22',
         severity: 'CRITICAL',
         layer: 'layer1_deterministic',
-        title: 'Directory traversal sequence (../ or ..\\) in tool argument',
-        message: `Path traversal sequence detected in "${toolName}" argument at ${fieldPath} (decoded: "${slashNorm.slice(0, 120)}").`,
+        title: 'Null byte injection in tool argument',
+        message: `Null byte (\\0 / %00) detected in "${toolName}" argument at ${fieldPath}.`,
         ...(serverId !== undefined ? { serverId } : {}),
         toolName,
         fieldPath,
         evidence: {
-          ruleId: 'cwe22-dot-dot-slash',
+          ruleId: 'cwe22-null-byte',
           fieldPath,
-          decodedPreview: slashNorm.slice(0, 120),
         },
-      });
+      }),
+    );
+  }
+
+  let reportedTraversal = false;
+  for (const variant of expandedVariants) {
+    const slashNorm = variant.replace(/\\/g, '/');
+
+    // Step A: Raw ../ check BEFORE path.posix.normalize() so `foo/../bar` is still caught
+    if (!reportedTraversal && /(?:^|\/)\.\.(?:\/|$)/.test(slashNorm)) {
+      reportedTraversal = true;
+      const safePreview = redactSecrets(slashNorm.slice(0, 120));
+      findings.push(
+        finalizeFirewallFinding({
+          code: 'PATH_TRAVERSAL_CWE22',
+          severity: 'CRITICAL',
+          layer: 'layer1_deterministic',
+          title: 'Directory traversal sequence (../ or ..\\) in tool argument',
+          message: `Path traversal sequence detected in "${toolName}" argument at ${fieldPath} (decoded: "${safePreview}").`,
+          ...(serverId !== undefined ? { serverId } : {}),
+          toolName,
+          fieldPath,
+          evidence: {
+            ruleId: 'cwe22-dot-dot-slash',
+            fieldPath,
+            decodedPreview: safePreview,
+          },
+        }),
+      );
     }
 
-    for (const pathRule of SENSITIVE_PATH_RULES) {
-      if (pathRule.pattern.test(slashNorm)) {
-        // Deduplicate per ruleId + fieldPath
-        const alreadyAdded = findings.some(
-          (f) =>
-            f.code === 'PATH_TRAVERSAL_CWE22' &&
-            f.fieldPath === fieldPath &&
-            f.evidence?.['ruleId'] === pathRule.id,
-        );
-        if (!alreadyAdded) {
-          findings.push({
-            code: 'PATH_TRAVERSAL_CWE22',
-            severity: pathRule.severity,
-            layer: 'layer1_deterministic',
-            title: pathRule.title,
-            message: `${pathRule.title} in "${toolName}" argument at ${fieldPath}.`,
-            ...(serverId !== undefined ? { serverId } : {}),
-            toolName,
-            fieldPath,
-            evidence: {
-              ruleId: pathRule.id,
-              fieldPath,
-              decodedPreview: slashNorm.slice(0, 120),
-            },
-          });
+    // Step B: path.posix.normalize() BEFORE sensitive path matching so `/etc//passwd`,
+    // `/etc/./passwd`, and `.aws//credentials` collapse to their canonical target paths.
+    const posixNorm = normalizePosixCandidate(slashNorm);
+    const pathCandidates = posixNorm !== slashNorm ? [slashNorm, posixNorm] : [slashNorm];
+
+    for (const candidatePath of pathCandidates) {
+      for (const pathRule of SENSITIVE_PATH_RULES) {
+        if (pathRule.pattern.test(candidatePath)) {
+          const alreadyAdded = findings.some(
+            (f) =>
+              f.code === 'PATH_TRAVERSAL_CWE22' &&
+              f.fieldPath === fieldPath &&
+              f.evidence?.['ruleId'] === pathRule.id,
+          );
+          if (!alreadyAdded) {
+            const safePreview = redactSecrets(candidatePath.slice(0, 120));
+            findings.push(
+              finalizeFirewallFinding({
+                code: 'PATH_TRAVERSAL_CWE22',
+                severity: pathRule.severity,
+                layer: 'layer1_deterministic',
+                title: pathRule.title,
+                message: `${pathRule.title} in "${toolName}" argument at ${fieldPath}.`,
+                ...(serverId !== undefined ? { serverId } : {}),
+                toolName,
+                fieldPath,
+                evidence: {
+                  ruleId: pathRule.id,
+                  fieldPath,
+                  decodedPreview: safePreview,
+                },
+              }),
+            );
+          }
         }
       }
     }
   }
 
   // 2. COMMAND_INJECTION_MCP05
-  for (const variant of variants) {
-    for (const cmdRule of COMMAND_INJECTION_RULES) {
-      const match = cmdRule.pattern.exec(variant);
-      if (match) {
-        const alreadyAdded = findings.some(
-          (f) =>
-            f.code === 'COMMAND_INJECTION_MCP05' &&
-            f.fieldPath === fieldPath &&
-            f.evidence?.['ruleId'] === cmdRule.id,
-        );
-        if (!alreadyAdded) {
-          const snippet = match[0].slice(0, 120);
-          findings.push({
-            code: 'COMMAND_INJECTION_MCP05',
-            severity: cmdRule.severity,
-            layer: 'layer1_deterministic',
-            title: cmdRule.title,
-            message: `${cmdRule.title} in "${toolName}" argument at ${fieldPath}: matched "${snippet}".`,
-            ...(serverId !== undefined ? { serverId } : {}),
-            toolName,
-            fieldPath,
-            evidence: {
-              ruleId: cmdRule.id,
-              fieldPath,
-              matchedSnippet: snippet,
-            },
-          });
+  for (const variant of expandedVariants) {
+    const trimmedVariant = variant.trim();
+    const isCleanHttpUrl = CLEAN_HTTP_QUERY_URL_RE.test(trimmedVariant);
+
+    // Secondary quote/escape-stripped candidate to defeat `;c'u'rl evil.sh` and `;c\url evil.sh`
+    const commandCandidates: string[] = [variant];
+    if (!isCleanHttpUrl && /[;|&`\r\n$<>]/.test(variant) && /['"\\]/.test(variant)) {
+      const dequoted = variant.replace(/['"]|\\(?=[A-Za-z0-9_./-])/g, '');
+      if (dequoted !== variant) {
+        commandCandidates.push(dequoted);
+      }
+    }
+
+    for (const cmdCandidate of commandCandidates) {
+      for (const cmdRule of COMMAND_INJECTION_RULES) {
+        if (cmdRule.skipOnCleanHttpUrl && isCleanHttpUrl) {
+          continue;
+        }
+        const match = cmdRule.pattern.exec(cmdCandidate);
+        if (match) {
+          const alreadyAdded = findings.some(
+            (f) =>
+              f.code === 'COMMAND_INJECTION_MCP05' &&
+              f.fieldPath === fieldPath &&
+              f.evidence?.['ruleId'] === cmdRule.id,
+          );
+          if (!alreadyAdded) {
+            const safeSnippet = redactSecrets(match[0].slice(0, 120));
+            findings.push(
+              finalizeFirewallFinding({
+                code: 'COMMAND_INJECTION_MCP05',
+                severity: cmdRule.severity,
+                layer: 'layer1_deterministic',
+                title: cmdRule.title,
+                message: `${cmdRule.title} in "${toolName}" argument at ${fieldPath}: matched "${safeSnippet}".`,
+                ...(serverId !== undefined ? { serverId } : {}),
+                toolName,
+                fieldPath,
+                evidence: {
+                  ruleId: cmdRule.id,
+                  fieldPath,
+                  matchedSnippet: safeSnippet,
+                },
+              }),
+            );
+          }
         }
       }
     }
 
     // CVE-2025-6514-style command-bearing URL / endpoint arguments
-    const trimmedVariant = variant.trim();
     if (URI_SCHEME_PREFIX_RE.test(trimmedVariant)) {
       const isPseudoScheme = UNSAFE_PSEUDO_SCHEME_RE.test(trimmedVariant);
       const breakoutMatch = CVE_2025_6514_URL_BREAKOUT_RE.exec(trimmedVariant);
@@ -366,24 +422,27 @@ function inspectStringValue(
             f.evidence?.['ruleId'] === 'mcp05-cve-2025-6514-url-injection',
         );
         if (!alreadyAdded) {
-          const snippet = isPseudoScheme
+          const rawSnippet = isPseudoScheme
             ? trimmedVariant.slice(0, 60)
             : (breakoutMatch?.[0]?.slice(0, 120) ?? trimmedVariant.slice(0, 80));
-          findings.push({
-            code: 'COMMAND_INJECTION_MCP05',
-            severity: 'CRITICAL',
-            layer: 'layer1_deterministic',
-            title: 'Command-bearing URL / endpoint payload (CVE-2025-6514 pattern)',
-            message: `Unsafe command-bearing URI detected in "${toolName}" argument at ${fieldPath}: "${snippet}".`,
-            ...(serverId !== undefined ? { serverId } : {}),
-            toolName,
-            fieldPath,
-            evidence: {
-              ruleId: 'mcp05-cve-2025-6514-url-injection',
+          const safeSnippet = redactSecrets(rawSnippet);
+          findings.push(
+            finalizeFirewallFinding({
+              code: 'COMMAND_INJECTION_MCP05',
+              severity: 'CRITICAL',
+              layer: 'layer1_deterministic',
+              title: 'Command-bearing URL / endpoint payload (CVE-2025-6514 pattern)',
+              message: `Unsafe command-bearing URI detected in "${toolName}" argument at ${fieldPath}: "${safeSnippet}".`,
+              ...(serverId !== undefined ? { serverId } : {}),
+              toolName,
               fieldPath,
-              matchedSnippet: snippet,
-            },
-          });
+              evidence: {
+                ruleId: 'mcp05-cve-2025-6514-url-injection',
+                fieldPath,
+                matchedSnippet: safeSnippet,
+              },
+            }),
+          );
         }
       }
     }
@@ -391,7 +450,7 @@ function inspectStringValue(
 
   // 3. SECRET_EXFILTRATION
   if (!isPureUuidOrHex) {
-    for (const variant of variants) {
+    for (const variant of expandedVariants) {
       for (const secretRule of SECRET_PATTERNS) {
         const match = secretRule.pattern.exec(variant);
         if (match) {
@@ -406,23 +465,25 @@ function inspectStringValue(
               f.evidence?.['secretType'] === secretRule.id,
           );
           if (!alreadyAdded) {
-            const redacted = redactSecret(matchedToken);
-            findings.push({
-              code: 'SECRET_EXFILTRATION',
-              severity: secretRule.severity,
-              layer: 'layer1_deterministic',
-              title: `Outbound ${secretRule.label} detected in tool argument`,
-              message: `High-confidence ${secretRule.label} (${redacted}) detected leaving via "${toolName}" at ${fieldPath}.`,
-              ...(serverId !== undefined ? { serverId } : {}),
-              toolName,
-              fieldPath,
-              evidence: {
-                secretType: secretRule.id,
-                label: secretRule.label,
-                redactedMatch: redacted,
+            const redacted = maskSecretToken(matchedToken);
+            findings.push(
+              finalizeFirewallFinding({
+                code: 'SECRET_EXFILTRATION',
+                severity: secretRule.severity,
+                layer: 'layer1_deterministic',
+                title: `Outbound ${secretRule.label} detected in tool argument`,
+                message: `High-confidence ${secretRule.label} (${redacted}) detected leaving via "${toolName}" at ${fieldPath}.`,
+                ...(serverId !== undefined ? { serverId } : {}),
+                toolName,
                 fieldPath,
-              },
-            });
+                evidence: {
+                  secretType: secretRule.id,
+                  label: secretRule.label,
+                  redactedMatch: redacted,
+                  fieldPath,
+                },
+              }),
+            );
           }
         }
       }
@@ -432,7 +493,7 @@ function inspectStringValue(
 
 function walkArguments(
   value: unknown,
-  path: string,
+  pathStr: string,
   depth: number,
   maxDepth: number,
   serverId: string | undefined,
@@ -443,21 +504,23 @@ function walkArguments(
   if (depth > maxDepth) {
     if (!depthExceededState.reported) {
       depthExceededState.reported = true;
-      findings.push({
-        code: 'COMMAND_INJECTION_MCP05',
-        severity: 'HIGH',
-        layer: 'layer1_deterministic',
-        title: 'Argument recursion depth limit exceeded',
-        message: `Tool "${toolName}" arguments exceeded max inspection depth (${maxDepth}) at ${path}; blocked to prevent DoS/evasion.`,
-        ...(serverId !== undefined ? { serverId } : {}),
-        toolName,
-        fieldPath: path,
-        evidence: {
-          ruleId: 'firewall-max-depth-exceeded',
-          maxDepth,
-          fieldPath: path,
-        },
-      });
+      findings.push(
+        finalizeFirewallFinding({
+          code: 'COMMAND_INJECTION_MCP05',
+          severity: 'HIGH',
+          layer: 'layer1_deterministic',
+          title: 'Argument recursion depth limit exceeded',
+          message: `Tool "${toolName}" arguments exceeded max inspection depth (${maxDepth}) at ${pathStr}; blocked to prevent DoS/evasion.`,
+          ...(serverId !== undefined ? { serverId } : {}),
+          toolName,
+          fieldPath: pathStr,
+          evidence: {
+            ruleId: 'firewall-max-depth-exceeded',
+            maxDepth,
+            fieldPath: pathStr,
+          },
+        }),
+      );
     }
     return;
   }
@@ -467,7 +530,7 @@ function walkArguments(
   }
 
   if (typeof value === 'string') {
-    inspectStringValue(value, path, serverId, toolName, findings);
+    inspectStringValue(value, pathStr, serverId, toolName, findings);
     return;
   }
 
@@ -475,7 +538,7 @@ function walkArguments(
     for (let i = 0; i < value.length; i++) {
       walkArguments(
         value[i],
-        `${path}[${i}]`,
+        `${pathStr}[${i}]`,
         depth + 1,
         maxDepth,
         serverId,
@@ -489,9 +552,9 @@ function walkArguments(
 
   if (typeof value === 'object') {
     const record = value as Record<string, unknown>;
-    for (const [key, val] of Object.entries(record)) {
-      const keyPath = `${path}.${key}`;
-      // Also inspect argument keys so secrets/injections smuggled inside dynamic property names are caught
+    for (const key of Object.keys(record)) {
+      const val = record[key];
+      const keyPath = `${pathStr}.${key}`;
       inspectStringValue(key, `${keyPath}(key)`, serverId, toolName, findings);
       walkArguments(
         val,
@@ -536,3 +599,5 @@ export function inspectToolCallArguments(
 
   return findings;
 }
+
+export { redactSecrets } from './secretPatterns.js';

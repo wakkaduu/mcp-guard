@@ -3,12 +3,17 @@ import { z } from 'zod';
 export const JsonRpcIdSchema = z.union([z.string(), z.number().int(), z.null()]);
 export type JsonRpcId = z.infer<typeof JsonRpcIdSchema>;
 
-export const McpToolSchema = z.object({
-  name: z.string().min(1),
-  description: z.string().optional(),
-  inputSchema: z.record(z.unknown()),
-  annotations: z.record(z.unknown()).optional(),
-});
+export const McpToolSchema = z
+  .object({
+    name: z.string().min(1),
+    title: z.string().optional(),
+    description: z.string().optional(),
+    inputSchema: z.record(z.unknown()),
+    outputSchema: z.record(z.unknown()).optional(),
+    annotations: z.record(z.unknown()).optional(),
+    _meta: z.record(z.unknown()).optional(),
+  })
+  .passthrough();
 export type McpTool = z.infer<typeof McpToolSchema>;
 
 export const JsonRpcErrorSchema = z.object({

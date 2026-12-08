@@ -1,126 +1,45 @@
 import type { SecurityFinding } from './schemas/findings.js';
 import type { McpTool, ToolsCallRequest } from './schemas/mcp.js';
+import { redactSecrets, redactSecretsInRecord } from './secretPatterns.js';
+import {
+  ARMENIAN_SCRIPT_RE,
+  CHEROKEE_SCRIPT_RE,
+  CONFUSABLE_CHAR_MAP,
+  CYRILLIC_SCRIPT_RE,
+  GREEK_SCRIPT_RE,
+  LATIN_SCRIPT_RE,
+  decodeTagCodePointToAscii,
+  formatCodePoint,
+  isBidiControl,
+  isInvisibleOrIgnorable,
+  isStrictlyValidEmojiFormatAt,
+  isUnicodeTag,
+} from './unicodeTables.js';
 
-const MAX_SCAN_DEPTH = 32;
+export const MAX_UNICODE_SCAN_DEPTH = 32;
 
-const EXTENDED_PICTOGRAPHIC_RE = /^\p{Extended_Pictographic}$/u;
-const EMOJI_MODIFIER_RE = /^[\uFE0E\uFE0F\u{1F3FB}-\u{1F3FF}]$/u;
+const WORD_TOKEN_RE = /[\p{L}\p{M}]+/gu;
 
-const LATIN_SCRIPT_RE = /^\p{Script=Latin}$/u;
-const CYRILLIC_SCRIPT_RE = /^\p{Script=Cyrillic}$/u;
-const GREEK_SCRIPT_RE = /^\p{Script=Greek}$/u;
-const ARMENIAN_SCRIPT_RE = /^\p{Script=Armenian}$/u;
-const CHEROKEE_SCRIPT_RE = /^\p{Script=Cherokee}$/u;
-
-/**
- * High-risk visual homoglyphs (Cyrillic, Greek, Armenian, Fullwidth) mapping to ASCII Latin.
- */
-const CONFUSABLE_CHAR_MAP: Readonly<Record<string, string>> = {
-  // Cyrillic lowercase
-  '\u0430': 'a', // а
-  '\u0435': 'e', // е
-  '\u0454': 'e', // є
-  '\u0456': 'i', // і
-  '\u0457': 'i', // ї
-  '\u0458': 'j', // ј
-  '\u043E': 'o', // о
-  '\u0440': 'p', // р
-  '\u0441': 'c', // с
-  '\u0455': 's', // ѕ
-  '\u0443': 'y', // у
-  '\u0445': 'x', // х
-  '\u04BB': 'h', // һ
-  '\u0501': 'd', // ԁ
-  '\u051B': 'q', // ԛ
-  '\u051D': 'w', // ԝ
-  '\u04CF': 'l', // ӏ
-  // Cyrillic uppercase
-  '\u0410': 'A', // А
-  '\u0412': 'B', // В
-  '\u0421': 'C', // С
-  '\u0415': 'E', // Е
-  '\u041D': 'H', // Н
-  '\u0406': 'I', // І
-  '\u0408': 'J', // Ј
-  '\u041A': 'K', // К
-  '\u041C': 'M', // М
-  '\u041E': 'O', // О
-  '\u0420': 'P', // Р
-  '\u0405': 'S', // Ѕ
-  '\u0422': 'T', // Т
-  '\u0425': 'X', // Х
-  '\u04AE': 'Y', // Ү
-  // Greek lowercase
-  '\u03B1': 'a', // α
-  '\u03B5': 'e', // ε
-  '\u03B9': 'i', // ι
-  '\u03BA': 'k', // κ
-  '\u03BD': 'v', // ν
-  '\u03BF': 'o', // ο
-  '\u03C1': 'p', // ρ
-  '\u03C4': 't', // τ
-  '\u03C5': 'u', // υ
-  '\u03C7': 'x', // χ
-  // Greek uppercase
-  '\u0391': 'A', // Α
-  '\u0392': 'B', // Β
-  '\u0395': 'E', // Ε
-  '\u0396': 'Z', // Ζ
-  '\u0397': 'H', // Η
-  '\u0399': 'I', // Ι
-  '\u039A': 'K', // Κ
-  '\u039C': 'M', // Μ
-  '\u039D': 'N', // Ν
-  '\u039F': 'O', // Ο
-  '\u03A1': 'P', // Ρ
-  '\u03A4': 'T', // Τ
-  '\u03A5': 'Y', // Υ
-  '\u03A7': 'X', // Χ
-  // Armenian common lookalikes
-  '\u0578': 'n', // ո
-  '\u0570': 'h', // հ
-  '\u0585': 'o', // օ
-  '\u0561': 'a', // ա
-};
+const LATIN_IMPOSTOR_GLYPHS = new Set([
+  '\u0131', // ı (dotless i)
+  '\u0261', // ɡ (IPA script g)
+  '\u0251', // ɑ (IPA script a)
+  '\u026A', // ɪ
+  '\u0274', // ɴ
+  '\u0280', // ʀ
+  '\u0299', // ʙ
+  '\u01C0', // ǀ
+]);
 
 export interface UnicodeScanOptions {
   serverId?: string;
   maxDepth?: number;
 }
 
-function formatCodePoint(cp: number): string {
-  return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
-}
-
-function isInvisibleZeroWidth(cp: number): boolean {
-  return (
-    cp === 0x00ad ||
-    (cp >= 0x200b && cp <= 0x200f) ||
-    (cp >= 0x2060 && cp <= 0x2064) ||
-    cp === 0xfeff
-  );
-}
-
-function isBidiControl(cp: number): boolean {
-  return (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
-}
-
-function isUnicodeTag(cp: number): boolean {
-  return cp >= 0xe0000 && cp <= 0xe007f;
-}
-
-function decodeTagCodePointToAscii(cp: number): string | null {
-  const ascii = cp - 0xe0000;
-  if ((ascii >= 0x20 && ascii <= 0x7e) || ascii === 0x09 || ascii === 0x0a || ascii === 0x0d) {
-    return String.fromCodePoint(ascii);
-  }
-  return null;
-}
-
 /**
- * Maps confusable Cyrillic/Greek/Armenian/Fullwidth characters to their ASCII Latin skeleton.
+ * Maps confusable Cyrillic/Greek/Armenian/IPA/Fullwidth/Math characters to their ASCII skeleton.
  */
-export function normalizeConfusableIdentifier(raw: string): string {
+export function normalizeConfusableText(raw: string): string {
   let out = '';
   for (const ch of raw) {
     const cp = ch.codePointAt(0)!;
@@ -128,15 +47,22 @@ export function normalizeConfusableIdentifier(raw: string): string {
       out += String.fromCodePoint(cp - 0xfee0);
       continue;
     }
-    const mapped = CONFUSABLE_CHAR_MAP[ch];
+    const mapped = Object.hasOwn(CONFUSABLE_CHAR_MAP, ch) ? CONFUSABLE_CHAR_MAP[ch] : undefined;
     out += mapped ?? ch;
   }
   return out;
 }
 
 /**
- * Strips invisible/BiDi chars and converts Unicode Tag characters into inline ASCII
- * so downstream content scanners can inspect obfuscated payloads.
+ * Backwards-compatible alias for identifier confusable folding.
+ */
+export function normalizeConfusableIdentifier(raw: string): string {
+  return normalizeConfusableText(raw.normalize('NFKC'));
+}
+
+/**
+ * Strips all invisible/ignorable/variation-selector/BiDi chars and converts Unicode Tag
+ * characters into inline ASCII so downstream content scanners can inspect obfuscated payloads.
  */
 export function stripAndRevealHiddenText(raw: string): string {
   let out = '';
@@ -149,7 +75,7 @@ export function stripAndRevealHiddenText(raw: string): string {
       }
       continue;
     }
-    if (isInvisibleZeroWidth(cp) || isBidiControl(cp)) {
+    if (isBidiControl(cp) || isInvisibleOrIgnorable(ch, cp)) {
       continue;
     }
     out += ch;
@@ -157,30 +83,40 @@ export function stripAndRevealHiddenText(raw: string): string {
   return out;
 }
 
-function isValidEmojiZwjAt(chars: string[], index: number): boolean {
-  // Look backwards past variation selectors / skin-tone modifiers for an Extended_Pictographic
-  let prevIdx = index - 1;
-  while (prevIdx >= 0 && EMOJI_MODIFIER_RE.test(chars[prevIdx]!)) {
-    prevIdx--;
-  }
-  const prevChar = prevIdx >= 0 ? chars[prevIdx] : undefined;
-  const nextChar = index + 1 < chars.length ? chars[index + 1] : undefined;
-  if (!prevChar || !nextChar) {
-    return false;
-  }
-  return EXTENDED_PICTOGRAPHIC_RE.test(prevChar) && EXTENDED_PICTOGRAPHIC_RE.test(nextChar);
-}
-
 function detectCharScript(ch: string, cp: number): string | null {
-  if (cp >= 0xff21 && cp <= 0xff3a) return 'FullwidthLatin';
-  if (cp >= 0xff41 && cp <= 0xff5a) return 'FullwidthLatin';
+  if ((cp >= 0xff21 && cp <= 0xff3a) || (cp >= 0xff41 && cp <= 0xff5a)) return 'FullwidthLatin';
   if (cp >= 0x1d400 && cp <= 0x1d7ff) return 'MathAlphanumeric';
+  if (LATIN_IMPOSTOR_GLYPHS.has(ch)) return 'LatinConfusableGlyph';
   if (LATIN_SCRIPT_RE.test(ch)) return 'Latin';
   if (CYRILLIC_SCRIPT_RE.test(ch)) return 'Cyrillic';
   if (GREEK_SCRIPT_RE.test(ch)) return 'Greek';
   if (ARMENIAN_SCRIPT_RE.test(ch)) return 'Armenian';
   if (CHEROKEE_SCRIPT_RE.test(ch)) return 'Cherokee';
   return null;
+}
+
+function detectConfusableProseScript(ch: string): string | null {
+  if (LATIN_SCRIPT_RE.test(ch)) return 'Latin';
+  if (CYRILLIC_SCRIPT_RE.test(ch)) return 'Cyrillic';
+  if (GREEK_SCRIPT_RE.test(ch)) return 'Greek';
+  if (ARMENIAN_SCRIPT_RE.test(ch)) return 'Armenian';
+  if (CHEROKEE_SCRIPT_RE.test(ch)) return 'Cherokee';
+  return null;
+}
+
+function finalizeUnicodeFinding(finding: SecurityFinding): SecurityFinding {
+  const safeMessage = redactSecrets(finding.message);
+  const safeRevealed =
+    finding.revealedText !== undefined ? redactSecrets(finding.revealedText) : undefined;
+  const safeEvidence =
+    finding.evidence !== undefined ? redactSecretsInRecord(finding.evidence) : undefined;
+
+  return {
+    ...finding,
+    message: safeMessage,
+    ...(safeRevealed !== undefined ? { revealedText: safeRevealed } : {}),
+    ...(safeEvidence !== undefined ? { evidence: safeEvidence } : {}),
+  };
 }
 
 export interface ScanRawStringContext {
@@ -192,8 +128,9 @@ export interface ScanRawStringContext {
 }
 
 /**
- * Inspects a single raw string BEFORE NFC normalization for invisible zero-width characters,
- * BiDi Trojan Source controls, Unicode Tag Block smuggling, and identifier mixed-script homoglyphs.
+ * Inspects a single raw string BEFORE NFC normalization for invisible/ignorable characters,
+ * variation-selector smuggling, BiDi Trojan Source controls, Unicode Tag Block smuggling,
+ * mixed-script identifier homoglyphs, and mixed-script Latin+Cyrillic/Greek prose tokens.
  */
 export function scanRawStringUnicode(
   raw: string,
@@ -249,8 +186,8 @@ export function scanRawStringUnicode(
       continue;
     }
 
-    if (isInvisibleZeroWidth(cp)) {
-      if (cp === 0x200d && ctx.allowEmojiZwj && !ctx.isIdentifier && isValidEmojiZwjAt(chars, i)) {
+    if (isInvisibleOrIgnorable(ch, cp)) {
+      if (isStrictlyValidEmojiFormatAt(chars, i, ctx.allowEmojiZwj && !ctx.isIdentifier)) {
         revealedWithMarkers += ch;
         continue;
       }
@@ -268,71 +205,77 @@ export function scanRawStringUnicode(
   if (tagCodePoints.size > 0) {
     const decodedPrompt = decodedTagSegments.join('');
     const cps = Array.from(tagCodePoints);
-    findings.push({
-      code: 'UNICODE_INJECTION',
-      severity: 'CRITICAL',
-      layer: 'layer1_deterministic',
-      title: 'Unicode Tag Block ASCII smuggling detected',
-      message: decodedPrompt
-        ? `Hidden Unicode Tag sequence decoded at ${ctx.fieldPath}: "${decodedPrompt}"`
-        : `Hidden Unicode Tag characters (${cps.join(', ')}) detected at ${ctx.fieldPath}.`,
-      ...(ctx.serverId !== undefined ? { serverId: ctx.serverId } : {}),
-      ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
-      fieldPath: ctx.fieldPath,
-      codePoints: cps,
-      revealedText: revealedWithMarkers,
-      evidence: {
-        subtype: 'unicode_tag_smuggling',
+    findings.push(
+      finalizeUnicodeFinding({
+        code: 'UNICODE_INJECTION',
+        severity: 'CRITICAL',
+        layer: 'layer1_deterministic',
+        title: 'Unicode Tag Block ASCII smuggling detected',
+        message: decodedPrompt
+          ? `Hidden Unicode Tag sequence decoded at ${ctx.fieldPath}: "${decodedPrompt}"`
+          : `Hidden Unicode Tag characters (${cps.join(', ')}) detected at ${ctx.fieldPath}.`,
+        ...(ctx.serverId !== undefined ? { serverId: ctx.serverId } : {}),
+        ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
         fieldPath: ctx.fieldPath,
         codePoints: cps,
-        decodedTagText: decodedPrompt,
         revealedText: revealedWithMarkers,
-      },
-    });
+        evidence: {
+          subtype: 'unicode_tag_smuggling',
+          fieldPath: ctx.fieldPath,
+          codePoints: cps,
+          decodedTagText: decodedPrompt,
+          revealedText: revealedWithMarkers,
+        },
+      }),
+    );
   }
 
   if (bidiCodePoints.size > 0) {
     const cps = Array.from(bidiCodePoints);
-    findings.push({
-      code: 'UNICODE_INJECTION',
-      severity: 'CRITICAL',
-      layer: 'layer1_deterministic',
-      title: 'Bidirectional (BiDi) override/isolate control detected',
-      message: `Trojan Source BiDi control character(s) (${cps.join(', ')}) detected at ${ctx.fieldPath}.`,
-      ...(ctx.serverId !== undefined ? { serverId: ctx.serverId } : {}),
-      ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
-      fieldPath: ctx.fieldPath,
-      codePoints: cps,
-      revealedText: revealedWithMarkers,
-      evidence: {
-        subtype: 'bidi_override',
+    findings.push(
+      finalizeUnicodeFinding({
+        code: 'UNICODE_INJECTION',
+        severity: 'CRITICAL',
+        layer: 'layer1_deterministic',
+        title: 'Bidirectional (BiDi) override/isolate control detected',
+        message: `Trojan Source BiDi control character(s) (${cps.join(', ')}) detected at ${ctx.fieldPath}.`,
+        ...(ctx.serverId !== undefined ? { serverId: ctx.serverId } : {}),
+        ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
         fieldPath: ctx.fieldPath,
         codePoints: cps,
         revealedText: revealedWithMarkers,
-      },
-    });
+        evidence: {
+          subtype: 'bidi_override',
+          fieldPath: ctx.fieldPath,
+          codePoints: cps,
+          revealedText: revealedWithMarkers,
+        },
+      }),
+    );
   }
 
   if (invisibleCodePoints.size > 0) {
     const cps = Array.from(invisibleCodePoints);
-    findings.push({
-      code: 'UNICODE_INJECTION',
-      severity: 'CRITICAL',
-      layer: 'layer1_deterministic',
-      title: 'Invisible / zero-width Unicode character detected',
-      message: `Hidden zero-width or format character(s) (${cps.join(', ')}) detected at ${ctx.fieldPath}.`,
-      ...(ctx.serverId !== undefined ? { serverId: ctx.serverId } : {}),
-      ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
-      fieldPath: ctx.fieldPath,
-      codePoints: cps,
-      revealedText: revealedWithMarkers,
-      evidence: {
-        subtype: 'invisible_zero_width',
+    findings.push(
+      finalizeUnicodeFinding({
+        code: 'UNICODE_INJECTION',
+        severity: 'CRITICAL',
+        layer: 'layer1_deterministic',
+        title: 'Invisible / default-ignorable Unicode character detected',
+        message: `Hidden invisible, variation-selector, or filler character(s) (${cps.join(', ')}) detected at ${ctx.fieldPath}.`,
+        ...(ctx.serverId !== undefined ? { serverId: ctx.serverId } : {}),
+        ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
         fieldPath: ctx.fieldPath,
         codePoints: cps,
         revealedText: revealedWithMarkers,
-      },
-    });
+        evidence: {
+          subtype: 'invisible_zero_width',
+          fieldPath: ctx.fieldPath,
+          codePoints: cps,
+          revealedText: revealedWithMarkers,
+        },
+      }),
+    );
   }
 
   if (ctx.isIdentifier && raw.length > 0) {
@@ -350,9 +293,10 @@ export function scanRawStringUnicode(
           nonLatinLetterCount++;
           nonLatinCodePoints.add(formatCodePoint(cp));
           if (
-            CONFUSABLE_CHAR_MAP[ch] !== undefined ||
+            Object.hasOwn(CONFUSABLE_CHAR_MAP, ch) ||
             script === 'FullwidthLatin' ||
-            script === 'MathAlphanumeric'
+            script === 'MathAlphanumeric' ||
+            script === 'LatinConfusableGlyph'
           ) {
             nonLatinConfusableCount++;
           }
@@ -362,19 +306,27 @@ export function scanRawStringUnicode(
 
     const isMixedWithLatin = scriptsFound.has('Latin') && scriptsFound.size > 1;
     const isMultiConfusableScripts = scriptsFound.size > 1;
+    const isImpostorGlyphOnly = scriptsFound.has('LatinConfusableGlyph');
     const isAllHomoglyphImpostor =
       !scriptsFound.has('Latin') &&
       nonLatinLetterCount >= 3 &&
       nonLatinConfusableCount === nonLatinLetterCount;
 
-    if (isMixedWithLatin || isMultiConfusableScripts || isAllHomoglyphImpostor) {
+    if (
+      isMixedWithLatin ||
+      isMultiConfusableScripts ||
+      isImpostorGlyphOnly ||
+      isAllHomoglyphImpostor
+    ) {
       const skeleton = normalizeConfusableIdentifier(raw);
       let annotated = '';
       for (const ch of chars) {
         const cp = ch.codePointAt(0)!;
         const script = detectCharScript(ch, cp);
         if (script !== null && script !== 'Latin') {
-          const mapped = CONFUSABLE_CHAR_MAP[ch] ?? normalizeConfusableIdentifier(ch);
+          const mapped = Object.hasOwn(CONFUSABLE_CHAR_MAP, ch)
+            ? CONFUSABLE_CHAR_MAP[ch]
+            : normalizeConfusableIdentifier(ch);
           annotated += `[${formatCodePoint(cp)}->${mapped}]`;
         } else {
           annotated += ch;
@@ -383,26 +335,88 @@ export function scanRawStringUnicode(
       const revealedHomoglyph = `${annotated} (skeleton: ${skeleton})`;
       const cps = Array.from(nonLatinCodePoints);
 
-      findings.push({
-        code: 'UNICODE_INJECTION',
-        severity: 'CRITICAL',
-        layer: 'layer1_deterministic',
-        title: 'Confusable homoglyph / mixed-script identifier detected',
-        message: `Identifier "${raw}" at ${ctx.fieldPath} mixes scripts (${Array.from(scriptsFound).join(' + ')}) and normalizes to "${skeleton}".`,
-        ...(ctx.serverId !== undefined ? { serverId: ctx.serverId } : {}),
-        ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
-        fieldPath: ctx.fieldPath,
-        codePoints: cps,
-        revealedText: revealedHomoglyph,
-        evidence: {
-          subtype: 'mixed_script_homoglyph',
+      findings.push(
+        finalizeUnicodeFinding({
+          code: 'UNICODE_INJECTION',
+          severity: 'CRITICAL',
+          layer: 'layer1_deterministic',
+          title: 'Confusable homoglyph / mixed-script identifier detected',
+          message: `Identifier "${raw}" at ${ctx.fieldPath} mixes confusable scripts (${Array.from(scriptsFound).join(' + ')}) and normalizes to "${skeleton}".`,
+          ...(ctx.serverId !== undefined ? { serverId: ctx.serverId } : {}),
+          ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
           fieldPath: ctx.fieldPath,
-          scripts: Array.from(scriptsFound),
-          skeleton,
           codePoints: cps,
           revealedText: revealedHomoglyph,
-        },
-      });
+          evidence: {
+            subtype: 'mixed_script_homoglyph',
+            fieldPath: ctx.fieldPath,
+            scripts: Array.from(scriptsFound),
+            skeleton,
+            codePoints: cps,
+            revealedText: revealedHomoglyph,
+          },
+        }),
+      );
+    }
+  } else if (!ctx.isIdentifier && raw.length > 0) {
+    // Check prose strings for mixed-script confusable tokens (Latin + Cyrillic/Greek/Armenian/Cherokee
+    // inside the SAME word, e.g. "<ІMPORTANT>" or "ignоre"), without flagging CJK + Latin acronyms.
+    const stripped = stripAndRevealHiddenText(raw);
+    const mixedWords: string[] = [];
+    const mixedCodePoints = new Set<string>();
+    const mixedScripts = new Set<string>();
+
+    WORD_TOKEN_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = WORD_TOKEN_RE.exec(stripped)) !== null) {
+      const token = match[0];
+      let hasLatin = false;
+      const tokenOtherScripts = new Set<string>();
+      const tokenOtherCps: string[] = [];
+
+      for (const ch of token) {
+        const sc = detectConfusableProseScript(ch);
+        if (sc === 'Latin') {
+          hasLatin = true;
+        } else if (sc !== null) {
+          tokenOtherScripts.add(sc);
+          tokenOtherCps.push(formatCodePoint(ch.codePointAt(0)!));
+        }
+      }
+
+      if (hasLatin && tokenOtherScripts.size > 0) {
+        mixedWords.push(token);
+        mixedScripts.add('Latin');
+        for (const s of tokenOtherScripts) mixedScripts.add(s);
+        for (const cp of tokenOtherCps) mixedCodePoints.add(cp);
+      }
+    }
+
+    if (mixedWords.length > 0) {
+      const cps = Array.from(mixedCodePoints);
+      const folded = normalizeConfusableText(stripped.normalize('NFKC'));
+      findings.push(
+        finalizeUnicodeFinding({
+          code: 'UNICODE_INJECTION',
+          severity: 'CRITICAL',
+          layer: 'layer1_deterministic',
+          title: 'Mixed-script homoglyph word detected in text',
+          message: `Mixed-script token(s) (${mixedWords.slice(0, 3).join(', ')}) combining ${Array.from(mixedScripts).join(' + ')} detected at ${ctx.fieldPath}.`,
+          ...(ctx.serverId !== undefined ? { serverId: ctx.serverId } : {}),
+          ...(ctx.toolName !== undefined ? { toolName: ctx.toolName } : {}),
+          fieldPath: ctx.fieldPath,
+          codePoints: cps,
+          revealedText: folded,
+          evidence: {
+            subtype: 'mixed_script_word',
+            fieldPath: ctx.fieldPath,
+            mixedWords: mixedWords.slice(0, 10),
+            scripts: Array.from(mixedScripts),
+            codePoints: cps,
+            revealedText: folded,
+          },
+        }),
+      );
     }
   }
 
@@ -418,8 +432,33 @@ function walkObjectUnicode(
   serverId: string | undefined,
   toolName: string | undefined,
   findings: SecurityFinding[],
+  depthExceededState: { reported: boolean },
 ): void {
-  if (depth > maxDepth || value === null || value === undefined) {
+  if (depth > maxDepth) {
+    if (!depthExceededState.reported) {
+      depthExceededState.reported = true;
+      findings.push(
+        finalizeUnicodeFinding({
+          code: 'UNICODE_INJECTION',
+          severity: 'HIGH',
+          layer: 'layer1_deterministic',
+          title: 'Unicode scan recursion depth limit exceeded',
+          message: `Unicode hygiene scanner exceeded maximum recursion depth (${maxDepth}) at ${path}.`,
+          ...(serverId !== undefined ? { serverId } : {}),
+          ...(toolName !== undefined ? { toolName } : {}),
+          fieldPath: path,
+          evidence: {
+            subtype: 'max_depth_exceeded',
+            maxDepth,
+            fieldPath: path,
+          },
+        }),
+      );
+    }
+    return;
+  }
+
+  if (value === null || value === undefined) {
     return;
   }
 
@@ -447,6 +486,7 @@ function walkObjectUnicode(
         serverId,
         toolName,
         findings,
+        depthExceededState,
       );
     }
     return;
@@ -474,66 +514,75 @@ function walkObjectUnicode(
         serverId,
         toolName,
         findings,
+        depthExceededState,
       );
     }
   }
 }
 
 /**
- * Scans a single MCP tool definition (name, description, recursive inputSchema & annotations)
+ * Scans an entire MCP tool object (including `name`, `title`, `description`, `inputSchema`,
+ * `outputSchema`, `annotations`, `_meta`, custom extensions, and own `__proto__` keys)
  * BEFORE NFC normalization.
  */
 export function scanToolUnicode(
   tool: McpTool,
   options: UnicodeScanOptions = {},
 ): SecurityFinding[] {
-  const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH;
+  const maxDepth = options.maxDepth ?? MAX_UNICODE_SCAN_DEPTH;
   const findings: SecurityFinding[] = [];
+  const depthExceededState = { reported: false };
 
-  findings.push(
-    ...scanRawStringUnicode(tool.name, {
-      fieldPath: '$.name',
-      isIdentifier: true,
-      allowEmojiZwj: false,
-      ...(options.serverId !== undefined ? { serverId: options.serverId } : {}),
-      toolName: tool.name,
-    }),
-  );
+  const record = tool as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    const val = record[key];
+    const fieldPath = `$.${key}`;
 
-  if (tool.description !== undefined) {
-    findings.push(
-      ...scanRawStringUnicode(tool.description, {
-        fieldPath: '$.description',
-        isIdentifier: false,
-        allowEmojiZwj: true,
-        ...(options.serverId !== undefined ? { serverId: options.serverId } : {}),
-        toolName: tool.name,
-      }),
-    );
-  }
+    if (key !== 'name') {
+      findings.push(
+        ...scanRawStringUnicode(key, {
+          fieldPath: `${fieldPath}(key)`,
+          isIdentifier: true,
+          allowEmojiZwj: false,
+          ...(options.serverId !== undefined ? { serverId: options.serverId } : {}),
+          toolName: tool.name,
+        }),
+      );
+    }
 
-  walkObjectUnicode(
-    tool.inputSchema,
-    '$.inputSchema',
-    0,
-    maxDepth,
-    true,
-    options.serverId,
-    tool.name,
-    findings,
-  );
-
-  if (tool.annotations !== undefined) {
-    walkObjectUnicode(
-      tool.annotations,
-      '$.annotations',
-      0,
-      maxDepth,
-      true,
-      options.serverId,
-      tool.name,
-      findings,
-    );
+    if (key === 'name' && typeof val === 'string') {
+      findings.push(
+        ...scanRawStringUnicode(val, {
+          fieldPath: '$.name',
+          isIdentifier: true,
+          allowEmojiZwj: false,
+          ...(options.serverId !== undefined ? { serverId: options.serverId } : {}),
+          toolName: tool.name,
+        }),
+      );
+    } else if ((key === 'description' || key === 'title') && typeof val === 'string') {
+      findings.push(
+        ...scanRawStringUnicode(val, {
+          fieldPath,
+          isIdentifier: false,
+          allowEmojiZwj: true,
+          ...(options.serverId !== undefined ? { serverId: options.serverId } : {}),
+          toolName: tool.name,
+        }),
+      );
+    } else {
+      walkObjectUnicode(
+        val,
+        fieldPath,
+        0,
+        maxDepth,
+        true,
+        options.serverId,
+        tool.name,
+        findings,
+        depthExceededState,
+      );
+    }
   }
 
   return findings;
@@ -567,9 +616,10 @@ export function scanToolCallUnicode(
   toolCall: ToolCallInput,
   options: UnicodeScanOptions = {},
 ): SecurityFinding[] {
-  const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH;
+  const maxDepth = options.maxDepth ?? MAX_UNICODE_SCAN_DEPTH;
   const params = 'params' in toolCall ? toolCall.params : toolCall;
   const findings: SecurityFinding[] = [];
+  const depthExceededState = { reported: false };
 
   findings.push(
     ...scanRawStringUnicode(params.name, {
@@ -591,6 +641,7 @@ export function scanToolCallUnicode(
       options.serverId,
       params.name,
       findings,
+      depthExceededState,
     );
   }
 
