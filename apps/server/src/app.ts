@@ -6,8 +6,10 @@ import {
   AuditLogStore,
   McpGuardEngine,
   McpProxyInterceptor,
+  SemanticClassifier,
   type EngineMode,
   type McpLockfileV1,
+  type SemanticClassifierStatus,
 } from '@mcp-guard/core';
 import { Hono } from 'hono';
 import { createAuditRoutes } from './auditRoutes.js';
@@ -22,6 +24,7 @@ export interface HealthResponse {
   version: string;
   uptimeSec: number;
   memoryRssMb: number;
+  semanticProviders: SemanticClassifierStatus;
 }
 
 export interface CreateAppOptions {
@@ -33,12 +36,15 @@ export interface CreateAppOptions {
   auditStore?: AuditLogStore;
   engine?: McpGuardEngine;
   interceptor?: McpProxyInterceptor;
+  semanticClassifier?: SemanticClassifier;
   maxBodyBytes?: number;
   upstreamTimeoutMs?: number;
   auditHeartbeatMs?: number;
 }
 
-export function buildHealthPayload(): HealthResponse {
+export function buildHealthPayload(
+  semanticStatus?: SemanticClassifierStatus,
+): HealthResponse {
   const rssBytes = process.memoryUsage().rss;
   return {
     status: 'ok',
@@ -46,6 +52,9 @@ export function buildHealthPayload(): HealthResponse {
     version: SERVICE_VERSION,
     uptimeSec: Math.round(process.uptime() * 100) / 100,
     memoryRssMb: Math.round((rssBytes / (1024 * 1024)) * 100) / 100,
+    semanticProviders:
+      semanticStatus ??
+      new SemanticClassifier().getStatus(),
   };
 }
 
@@ -63,10 +72,15 @@ export function createApp(optionsOrWebDistDir?: string | CreateAppOptions): Hono
   const webDistDir = options.webDistDir ?? resolveWebDistDir();
   const defaultMode = options.defaultMode ?? 'enforce';
   const auditStore = options.auditStore ?? new AuditLogStore();
+  const semanticClassifier =
+    options.semanticClassifier ??
+    options.engine?.semanticClassifier ??
+    new SemanticClassifier();
   const engine =
     options.engine ??
     new McpGuardEngine({
       mode: defaultMode,
+      semanticClassifier,
       ...(options.lockfile !== undefined ? { lockfile: options.lockfile } : {}),
     });
   const interceptor =
@@ -80,7 +94,7 @@ export function createApp(optionsOrWebDistDir?: string | CreateAppOptions): Hono
   const app = new Hono();
 
   app.get('/health', (c) => {
-    return c.json(buildHealthPayload(), 200);
+    return c.json(buildHealthPayload(semanticClassifier.getStatus()), 200);
   });
 
   app.route(

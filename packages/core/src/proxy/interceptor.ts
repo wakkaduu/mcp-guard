@@ -138,6 +138,8 @@ export interface InterceptContext {
   lockfile?: McpLockfileV1;
   knownServers?: Record<string, McpTool[]>;
   requestScope?: string;
+  enableSemantic?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface ClientInterceptDecision {
@@ -690,6 +692,202 @@ export class McpProxyInterceptor {
     }
 
     return this.interceptSingleServerObject(payload, context, mode);
+  }
+
+  /**
+   * Async server -> client interception supporting optional Layer 2 semantic triage
+   * (`engine.inspectToolsListAsync`) on `tools/list` responses.
+   */
+  public async interceptServerMessageAsync(
+    rawMessage: string | unknown,
+    context: InterceptContext,
+  ): Promise<ServerInterceptDecision> {
+    const mode = context.mode ?? this.defaultMode;
+    const start = performance.now();
+    const parsed = this.parseRawInput(rawMessage);
+
+    if (!parsed.ok) {
+      return this.interceptServerMessage(rawMessage, context);
+    }
+
+    const payload = parsed.value;
+    if (Array.isArray(payload)) {
+      const outputItems: unknown[] = [];
+      const allFindings: SecurityFinding[] = [];
+      let aggregateVerdict: Verdict = 'ALLOW';
+      let maxRiskScore = 0;
+      let anyReplaced = false;
+
+      for (const item of payload) {
+        const sub = await this.interceptSingleServerObjectAsync(item, context, mode, start);
+        aggregateVerdict = mergeVerdict(aggregateVerdict, sub.verdict);
+        if (sub.riskScore > maxRiskScore) {
+          maxRiskScore = sub.riskScore;
+        }
+        allFindings.push(...sub.findings);
+        if (sub.action === 'replace') {
+          anyReplaced = true;
+        }
+        if (sub.action !== 'drop' && sub.outputMessage !== undefined) {
+          outputItems.push(sub.outputMessage);
+        }
+      }
+
+      return {
+        action: anyReplaced ? 'replace' : 'forward',
+        verdict: aggregateVerdict,
+        riskScore: maxRiskScore,
+        findings: allFindings,
+        outputMessage: outputItems,
+      };
+    }
+
+    return await this.interceptSingleServerObjectAsync(payload, context, mode, start);
+  }
+
+  private async interceptSingleServerObjectAsync(
+    item: unknown,
+    context: InterceptContext,
+    mode: EngineMode,
+    _start: number,
+  ): Promise<ServerInterceptDecision> {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return this.interceptSingleServerObject(item, context, mode);
+    }
+
+    const msg = item as Record<string, unknown>;
+    const method = typeof msg['method'] === 'string' ? msg['method'] : undefined;
+    if (method === 'notifications/tools/list_changed') {
+      return this.interceptSingleServerObject(item, context, mode);
+    }
+
+    const isNotification = !hasExplicitJsonRpcId(msg);
+    const exactId = isNotification ? undefined : extractExactId(msg);
+    const peeked =
+      method === undefined && (typeof exactId === 'string' || typeof exactId === 'number')
+        ? this.tracker.peek(exactId, context.requestScope)
+        : undefined;
+
+    const resultObj =
+      typeof msg['result'] === 'object' && msg['result'] !== null && !Array.isArray(msg['result'])
+        ? (msg['result'] as Record<string, unknown>)
+        : undefined;
+    const hasToolsArrayInResult = resultObj !== undefined && Array.isArray(resultObj['tools']);
+    const isToolsListResponse =
+      (peeked?.method === 'tools/list' && !Object.hasOwn(msg, 'error')) || hasToolsArrayInResult;
+
+    if (!isToolsListResponse || !Array.isArray(resultObj?.['tools'])) {
+      return this.interceptSingleServerObject(item, context, mode);
+    }
+
+    // Consume tracker entry now that we handle this tools/list response asynchronously
+    if (method === undefined && (typeof exactId === 'string' || typeof exactId === 'number')) {
+      this.tracker.consume(exactId, context.requestScope);
+    }
+
+    const rawTools = resultObj!['tools'] as unknown[];
+    const schemaErrors: SecurityFinding[] = [];
+    const validTools: McpTool[] = [];
+    for (let idx = 0; idx < rawTools.length; idx++) {
+      const rawTool = rawTools[idx];
+      const check = McpToolSchema.safeParse(rawTool);
+      if (!check.success) {
+        schemaErrors.push({
+          code: 'TOOL_POISONING_MCP03',
+          severity: 'CRITICAL',
+          layer: 'layer1_deterministic',
+          title: `Invalid MCP tool schema at tools[${idx}]`,
+          message: `Tool entry at index ${idx} failed MCP schema validation.`,
+          serverId: context.serverId,
+          fieldPath: `$.result.tools[${idx}]`,
+        });
+      } else {
+        validTools.push(rawTool as McpTool);
+      }
+    }
+
+    const knownServers = this.getKnownServersSnapshot(context.knownServers);
+    const inspection = await this.engine.inspectToolsListAsync(context.serverId, validTools, {
+      mode,
+      ...(context.lockfile !== undefined ? { lockfile: context.lockfile } : {}),
+      ...(knownServers !== undefined ? { knownServers } : {}),
+      ...(context.enableSemantic !== undefined
+        ? { enableSemantic: context.enableSemantic }
+        : {}),
+      ...(context.signal !== undefined ? { signal: context.signal } : {}),
+    });
+
+    const combinedFindings = [...schemaErrors, ...inspection.findings];
+    const finalVerdict: Verdict =
+      schemaErrors.length > 0
+        ? mode === 'enforce'
+          ? 'BLOCK'
+          : 'WARN'
+        : inspection.verdict;
+    const finalRiskScore =
+      schemaErrors.length > 0 ? Math.max(95, inspection.riskScore) : inspection.riskScore;
+    const shouldBlock = mode === 'enforce' && finalVerdict === 'BLOCK';
+
+    if (mode === 'enforce' && !shouldBlock && finalVerdict !== 'BLOCK' && schemaErrors.length === 0) {
+      this.recordKnownServerToolsLru(context.serverId, validTools);
+    }
+
+    this.auditStore.record({
+      transport: context.transport,
+      direction: 'server->client',
+      serverId: context.serverId,
+      method: 'tools/list',
+      verdict: finalVerdict,
+      riskScore: finalRiskScore,
+      findings: combinedFindings,
+      durationMs: inspection.durationMs,
+      blocked: shouldBlock,
+    });
+
+    if (shouldBlock) {
+      if (isNotification) {
+        return {
+          action: 'drop',
+          verdict: 'BLOCK',
+          riskScore: finalRiskScore,
+          findings: combinedFindings,
+        };
+      }
+
+      const synthetic: JsonRpcSyntheticErrorResponse = {
+        jsonrpc: '2.0',
+        id: exactId ?? null,
+        error: {
+          code: MCP_GUARD_ERR_TOOLS_LIST_BLOCKED,
+          message: `MCP-Guard blocked poisoned/unverified tools/list from "${context.serverId}": ${summarizeFindings(combinedFindings)}`,
+          data: {
+            verdict: finalVerdict,
+            riskScore: finalRiskScore,
+            findings: combinedFindings,
+            ...(inspection.lockfileDiff !== undefined
+              ? { lockfileDiff: inspection.lockfileDiff }
+              : {}),
+            ...(inspection.semantic !== undefined ? { semantic: inspection.semantic } : {}),
+          },
+        },
+      };
+
+      return {
+        action: 'replace',
+        verdict: 'BLOCK',
+        riskScore: finalRiskScore,
+        findings: combinedFindings,
+        outputMessage: synthetic,
+      };
+    }
+
+    return {
+      action: 'forward',
+      verdict: finalVerdict,
+      riskScore: finalRiskScore,
+      findings: combinedFindings,
+      outputMessage: item,
+    };
   }
 
   private interceptSingleServerObject(

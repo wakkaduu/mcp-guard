@@ -18,6 +18,7 @@ import type {
 } from './schemas/findings.js';
 import type { McpLockfileV1 } from './schemas/lockfile.js';
 import type { McpTool } from './schemas/mcp.js';
+import type { SemanticClassifier } from './semantic/classifier.js';
 import {
   scanToolCallUnicode,
   scanToolsListUnicode,
@@ -31,6 +32,7 @@ export interface McpGuardEngineOptions {
   lockfile?: McpLockfileV1;
   knownServers?: Record<string, McpTool[]>;
   maxDepth?: number;
+  semanticClassifier?: SemanticClassifier;
 }
 
 export interface InspectToolsListContext {
@@ -38,12 +40,23 @@ export interface InspectToolsListContext {
   lockfile?: McpLockfileV1;
   knownServers?: Record<string, McpTool[]>;
   maxDepth?: number;
+  semanticClassifier?: SemanticClassifier;
+  enableSemantic?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface InspectToolCallContext {
   mode?: EngineMode;
   lockfile?: McpLockfileV1;
   maxDepth?: number;
+}
+
+export interface SemanticInspectionMetadata {
+  executed: boolean;
+  provider: string;
+  cached: boolean;
+  degraded: boolean;
+  reason?: string;
 }
 
 export interface InspectionResult {
@@ -54,6 +67,7 @@ export interface InspectionResult {
   findings: SecurityFinding[];
   durationMs: number;
   lockfileDiff?: LockfileDiff;
+  semantic?: SemanticInspectionMetadata;
 }
 
 const SEVERITY_WEIGHTS: Readonly<Record<FindingSeverity, number>> = {
@@ -114,6 +128,7 @@ export class McpGuardEngine {
   private lockfile: McpLockfileV1 | undefined;
   private readonly knownServers: Record<string, McpTool[]>;
   private readonly maxDepth: number | undefined;
+  public readonly semanticClassifier: SemanticClassifier | undefined;
 
   constructor(options: McpGuardEngineOptions = {}) {
     this.defaultMode = options.mode ?? 'enforce';
@@ -128,6 +143,7 @@ export class McpGuardEngine {
       }
     }
     this.maxDepth = options.maxDepth;
+    this.semanticClassifier = options.semanticClassifier;
   }
 
   public setLockfile(lockfile: McpLockfileV1 | undefined): void {
@@ -277,6 +293,147 @@ export class McpGuardEngine {
       findings,
       durationMs,
       ...(lockfileDiff !== undefined ? { lockfileDiff } : {}),
+    };
+  }
+
+  /**
+   * Runs Layer 1 deterministic `inspectToolsList(...)` first, then optionally runs
+   * Layer 2 `SemanticClassifier` on non-blocked tools (skipping tools already pinned
+   * and unchanged in `mcp-lock.json` unless already cached), merging findings and
+   * recalculating `verdict` and `riskScore`.
+   */
+  public async inspectToolsListAsync(
+    serverId: string,
+    tools: McpTool[],
+    context: InspectToolsListContext = {},
+  ): Promise<InspectionResult> {
+    const start = performance.now();
+    const mode = context.mode ?? this.defaultMode;
+    const layer1 = this.inspectToolsList(serverId, tools, context);
+    const classifier = context.semanticClassifier ?? this.semanticClassifier;
+
+    if (context.enableSemantic === false) {
+      return {
+        ...layer1,
+        semantic: {
+          executed: false,
+          provider: 'none',
+          cached: false,
+          degraded: false,
+          reason: 'disabled',
+        },
+      };
+    }
+
+    if (!classifier) {
+      return {
+        ...layer1,
+        semantic: {
+          executed: false,
+          provider: 'none',
+          cached: false,
+          degraded: false,
+          reason: 'not_configured',
+        },
+      };
+    }
+
+    if (layer1.verdict === 'BLOCK') {
+      return {
+        ...layer1,
+        semantic: {
+          executed: false,
+          provider: 'none',
+          cached: false,
+          degraded: false,
+          reason: 'blocked_by_layer1',
+        },
+      };
+    }
+
+    const unchangedPinned = new Set(layer1.lockfileDiff?.unchangedTools ?? []);
+    const semanticFindings: SecurityFinding[] = [];
+    const providersUsed = new Set<string>();
+    const skipReasons = new Set<string>();
+    let anyExecuted = false;
+    let allCached = tools.length > 0;
+    let anyCached = false;
+    let anyDegraded = false;
+
+    for (const tool of tools) {
+      let canonicalSha256: string;
+      try {
+        canonicalSha256 = canonicalizeToolDefinition(tool).sha256;
+      } catch {
+        continue;
+      }
+
+      // Skip calling external LLM APIs for tools already pinned & unchanged in lockfile (unless cached)
+      if (unchangedPinned.has(tool.name) && !classifier.hasCached(canonicalSha256)) {
+        allCached = false;
+        skipReasons.add('pinned_in_lockfile');
+        continue;
+      }
+
+      const res = await classifier.classifyTool(tool, canonicalSha256, {
+        serverId,
+        ...(context.signal !== undefined ? { signal: context.signal } : {}),
+      });
+
+      if (!res.skipped) {
+        anyExecuted = true;
+        if (res.provider !== 'none') {
+          providersUsed.add(res.provider);
+        }
+        if (res.cached) {
+          anyCached = true;
+        } else {
+          allCached = false;
+        }
+      } else {
+        allCached = false;
+        if (res.reason) {
+          skipReasons.add(res.reason);
+        }
+      }
+
+      if (res.degraded) {
+        anyDegraded = true;
+      }
+
+      if (res.findings.length > 0) {
+        semanticFindings.push(...res.findings);
+      }
+    }
+
+    const mergedFindings = [...layer1.findings, ...semanticFindings];
+    const riskScore = calculateRiskScore(mergedFindings);
+    const verdict = determineVerdict(mergedFindings, mode);
+    const durationMs = Math.round((performance.now() - start) * 1000) / 1000;
+
+    const providerList = Array.from(providersUsed);
+    const providerLabel =
+      providerList.length === 0
+        ? 'none'
+        : providerList.length === 1
+          ? providerList[0]!
+          : 'mixed';
+    const reason =
+      !anyExecuted && skipReasons.size > 0 ? Array.from(skipReasons).join(',') : undefined;
+
+    return {
+      ...layer1,
+      verdict,
+      riskScore,
+      findings: mergedFindings,
+      durationMs,
+      semantic: {
+        executed: anyExecuted,
+        provider: providerLabel,
+        cached: anyExecuted && (allCached || anyCached),
+        degraded: anyDegraded,
+        ...(reason !== undefined ? { reason } : {}),
+      },
     };
   }
 

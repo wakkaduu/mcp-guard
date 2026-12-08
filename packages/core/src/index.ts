@@ -10,3 +10,4 @@ export * from './manifestScanner.js';
 export * from './argumentFirewall.js';
 export * from './engine.js';
 export * from './proxy/index.js';
+export * from './semantic/index.js';

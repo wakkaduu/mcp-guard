@@ -407,13 +407,17 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
         upstreamContentType.includes('application/json') ||
         (upstreamRes.status >= 200 && upstreamRes.status < 300)
       ) {
-        const serverDecision = config.interceptor.interceptServerMessage(upstreamBody.text, {
-          serverId,
-          transport: 'http',
-          mode,
-          requestScope,
-          ...(config.lockfile !== undefined ? { lockfile: config.lockfile } : {}),
-        });
+        const serverDecision = await config.interceptor.interceptServerMessageAsync(
+          upstreamBody.text,
+          {
+            serverId,
+            transport: 'http',
+            mode,
+            requestScope,
+            signal: c.req.raw.signal,
+            ...(config.lockfile !== undefined ? { lockfile: config.lockfile } : {}),
+          },
+        );
 
         const finalVerdict = mergeVerdict(clientDecision.verdict, serverDecision.verdict);
         c.header('x-mcp-guard-verdict', finalVerdict);
@@ -588,6 +592,14 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
       return c.json({ error: err instanceof Error ? err.message : 'Invalid mode' }, 400);
     }
 
+    let enableSemantic = true;
+    if (reqObj['enableSemantic'] !== undefined) {
+      if (typeof reqObj['enableSemantic'] !== 'boolean') {
+        return c.json({ error: 'Invalid enableSemantic: expected boolean' }, 400);
+      }
+      enableSemantic = reqObj['enableSemantic'];
+    }
+
     let lockfile = config.lockfile;
     if (reqObj['lockfile'] !== undefined) {
       const lockCheck = McpLockfileV1Schema.safeParse(reqObj['lockfile']);
@@ -635,8 +647,10 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
 
     let result: InspectionResult;
     if (targetPayload.kind === 'tools_list') {
-      result = config.engine.inspectToolsList(serverId, targetPayload.tools, {
+      result = await config.engine.inspectToolsListAsync(serverId, targetPayload.tools, {
         mode,
+        enableSemantic,
+        signal: c.req.raw.signal,
         ...(lockfile !== undefined ? { lockfile } : {}),
         ...(knownServers !== undefined ? { knownServers } : {}),
       });
