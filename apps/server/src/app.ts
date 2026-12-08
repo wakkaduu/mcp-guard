@@ -2,7 +2,17 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serveStatic } from '@hono/node-server/serve-static';
+import {
+  AuditLogStore,
+  McpGuardEngine,
+  McpProxyInterceptor,
+  type EngineMode,
+  type McpLockfileV1,
+} from '@mcp-guard/core';
 import { Hono } from 'hono';
+import { createAuditRoutes } from './auditRoutes.js';
+import { createProxyRoutes } from './proxyRoutes.js';
+import type { DnsLookupAllFn } from './ssrfGuard.js';
 
 export const SERVICE_VERSION = '0.1.0';
 
@@ -12,6 +22,20 @@ export interface HealthResponse {
   version: string;
   uptimeSec: number;
   memoryRssMb: number;
+}
+
+export interface CreateAppOptions {
+  webDistDir?: string;
+  allowLocalhost?: boolean;
+  lookupAll?: DnsLookupAllFn;
+  lockfile?: McpLockfileV1;
+  defaultMode?: EngineMode;
+  auditStore?: AuditLogStore;
+  engine?: McpGuardEngine;
+  interceptor?: McpProxyInterceptor;
+  maxBodyBytes?: number;
+  upstreamTimeoutMs?: number;
+  auditHeartbeatMs?: number;
 }
 
 export function buildHealthPayload(): HealthResponse {
@@ -30,12 +54,61 @@ function resolveWebDistDir(): string {
   return path.resolve(currentDir, '../../web/dist');
 }
 
-export function createApp(webDistDir = resolveWebDistDir()): Hono {
+export function createApp(optionsOrWebDistDir?: string | CreateAppOptions): Hono {
+  const options: CreateAppOptions =
+    typeof optionsOrWebDistDir === 'string'
+      ? { webDistDir: optionsOrWebDistDir }
+      : (optionsOrWebDistDir ?? {});
+
+  const webDistDir = options.webDistDir ?? resolveWebDistDir();
+  const defaultMode = options.defaultMode ?? 'enforce';
+  const auditStore = options.auditStore ?? new AuditLogStore();
+  const engine =
+    options.engine ??
+    new McpGuardEngine({
+      mode: defaultMode,
+      ...(options.lockfile !== undefined ? { lockfile: options.lockfile } : {}),
+    });
+  const interceptor =
+    options.interceptor ??
+    new McpProxyInterceptor({
+      engine,
+      auditStore,
+      defaultMode,
+    });
+
   const app = new Hono();
 
   app.get('/health', (c) => {
     return c.json(buildHealthPayload(), 200);
   });
+
+  app.route(
+    '/api',
+    createProxyRoutes({
+      engine,
+      auditStore,
+      interceptor,
+      defaultMode,
+      ...(options.allowLocalhost !== undefined ? { allowLocalhost: options.allowLocalhost } : {}),
+      ...(options.lookupAll !== undefined ? { lookupAll: options.lookupAll } : {}),
+      ...(options.lockfile !== undefined ? { lockfile: options.lockfile } : {}),
+      ...(options.maxBodyBytes !== undefined ? { maxBodyBytes: options.maxBodyBytes } : {}),
+      ...(options.upstreamTimeoutMs !== undefined
+        ? { upstreamTimeoutMs: options.upstreamTimeoutMs }
+        : {}),
+    }),
+  );
+
+  app.route(
+    '/api/audit',
+    createAuditRoutes({
+      auditStore,
+      ...(options.auditHeartbeatMs !== undefined
+        ? { heartbeatIntervalMs: options.auditHeartbeatMs }
+        : {}),
+    }),
+  );
 
   app.all('/api/*', (c) => {
     return c.json({ error: 'Not Found', path: c.req.path }, 404);
@@ -60,3 +133,9 @@ export function createApp(webDistDir = resolveWebDistDir()): Hono {
 
   return app;
 }
+
+export * from './auditRoutes.js';
+export * from './bodyLimit.js';
+export * from './proxyRoutes.js';
+export * from './sseParser.js';
+export * from './ssrfGuard.js';

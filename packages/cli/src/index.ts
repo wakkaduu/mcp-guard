@@ -21,29 +21,31 @@ import {
   type ToolCallInput,
 } from '@mcp-guard/core';
 import { z } from 'zod';
+import { runStdioProxy } from './stdioProxy.js';
 
 export const CLI_VERSION = '0.1.0';
 
-const HELP_TEXT = `mcp-guard v${CLI_VERSION} — Zero-trust deterministic security engine & lockfile CLI for MCP
+const HELP_TEXT = `mcp-guard v${CLI_VERSION} — Zero-trust deterministic security engine & dual-mode proxy for MCP
 
 Usage:
   mcp-guard lock <file> --server <id> [--out <lockfile>] [--json]
   mcp-guard verify <file> --lock <lockfile> --server <id> [--mode enforce|audit] [--json]
   mcp-guard scan <file> [--server <id>] [--lock <lockfile>] [--mode enforce|audit] [--json]
-  mcp-guard wrap [options]
+  mcp-guard wrap [--server <id>] [--lock <lockfile>] [--mode enforce|audit] [--audit-file <path>] -- <command> [args...]
 
 Commands:
   lock      Generate or update mcp-lock.json v1 from a tools/list payload or tool array
   verify    Verify live server tools against mcp-lock.json
   scan      Run full Layer 1 inspection on tools/list or tools/call JSON (honors --lock for both)
-  wrap      Wrap an MCP stdio/HTTP server with the live proxy (Gate 2)
+  wrap      Wrap a local MCP stdio server with the real-time zero-trust JSON-RPC proxy
 
 Options:
   -s, --server <id>       MCP server identifier
   -o, --out <path>        Output lockfile path for 'lock' (default: mcp-lock.json)
-  -l, --lock <path>       Input lockfile path for 'verify' or 'scan' (flags unpinned tools/call too)
+  -l, --lock <path>       Input lockfile path for 'verify', 'scan', or 'wrap'
   -m, --mode <mode>       'enforce' (default: exits 2 on BLOCK/mutation, 0 on ALLOW/WARN)
                           or 'audit' (downgrades blocks to WARN and exits 0)
+      --audit-file <path> Append JSONL audit events during 'wrap'
       --json              Emit structured JSON output
   -h, --help              Show this help message
   -v, --version           Show version number
@@ -78,7 +80,6 @@ const BareToolCallParamsSchema = z.object({
  * so own `__proto__` keys from `JSON.parse()` are preserved rather than stripped during cloning.
  */
 function parseInputPayload(rawValue: unknown): ParsedPayload {
-  // 1. Plain McpTool[]
   if (Array.isArray(rawValue) && ToolsArraySchema.safeParse(rawValue).success) {
     return { kind: 'tools_list', tools: rawValue as McpTool[] };
   }
@@ -89,7 +90,6 @@ function parseInputPayload(rawValue: unknown): ParsedPayload {
 
   const obj = rawValue as Record<string, unknown>;
 
-  // 2. JSON-RPC 2.0 tools/call request envelope
   if (obj['method'] === 'tools/call') {
     if (ToolsCallRequestSchema.safeParse(obj).success) {
       return { kind: 'tool_call', toolCall: obj as unknown as ToolCallInput };
@@ -99,33 +99,39 @@ function parseInputPayload(rawValue: unknown): ParsedPayload {
     }
   }
 
-  // 3. JSON-RPC 2.0 tools/list response envelope: { jsonrpc: "2.0", id, result: { tools: [...] } }
   if (typeof obj['result'] === 'object' && obj['result'] !== null) {
     const resultObj = obj['result'] as Record<string, unknown>;
-    if (Array.isArray(resultObj['tools']) && ToolsArraySchema.safeParse(resultObj['tools']).success) {
+    if (
+      Array.isArray(resultObj['tools']) &&
+      ToolsArraySchema.safeParse(resultObj['tools']).success
+    ) {
       return { kind: 'tools_list', tools: resultObj['tools'] as McpTool[] };
     }
   }
 
-  // 4. ToolsListResult object: { tools: [...] }
-  if ('tools' in obj && Array.isArray(obj['tools']) && ToolsArraySchema.safeParse(obj['tools']).success) {
+  if (
+    'tools' in obj &&
+    Array.isArray(obj['tools']) &&
+    ToolsArraySchema.safeParse(obj['tools']).success
+  ) {
     return { kind: 'tools_list', tools: obj['tools'] as McpTool[] };
   }
 
-  // 5. Multi-server registry object: { servers: { serverA: [...], serverB: [...] } }
   if ('servers' in obj && !('lockfileVersion' in obj)) {
     if (MultiServerRegistrySchema.safeParse(obj).success) {
       return { kind: 'multi_server', servers: obj['servers'] as Record<string, McpTool[]> };
     }
   }
 
-  // 6. Single McpTool object (has inputSchema)
   if ('inputSchema' in obj && McpToolSchema.safeParse(obj).success) {
     return { kind: 'tools_list', tools: [obj as McpTool] };
   }
 
-  // 7. Bare tools/call params object: { name: "...", arguments: { ... } }
-  if ('name' in obj && !('inputSchema' in obj) && BareToolCallParamsSchema.safeParse(obj).success) {
+  if (
+    'name' in obj &&
+    !('inputSchema' in obj) &&
+    BareToolCallParamsSchema.safeParse(obj).success
+  ) {
     return { kind: 'tool_call', toolCall: obj as unknown as ToolCallInput };
   }
 
@@ -196,22 +202,38 @@ function formatFindingsReport(result: InspectionResult): string {
   return `${lines.join('\n')}\n`;
 }
 
+function splitDoubleDash(argv: string[]): { cliArgs: string[]; passthroughArgs: string[] } {
+  const sepIdx = argv.indexOf('--');
+  if (sepIdx === -1) {
+    return { cliArgs: argv, passthroughArgs: [] };
+  }
+  return {
+    cliArgs: argv.slice(0, sepIdx),
+    passthroughArgs: argv.slice(sepIdx + 1),
+  };
+}
+
+const CLI_PARSE_OPTIONS = {
+  help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'v' },
+  server: { type: 'string', short: 's' },
+  out: { type: 'string', short: 'o' },
+  lock: { type: 'string', short: 'l' },
+  mode: { type: 'string', short: 'm' },
+  'audit-file': { type: 'string' },
+  json: { type: 'boolean' },
+} as const;
+
 export function runCli(argv: string[], io: CliIo = DEFAULT_IO): number {
+  const { cliArgs, passthroughArgs } = splitDoubleDash(argv);
+
   let parsedArgs: ReturnType<typeof parseArgs>;
   try {
     parsedArgs = parseArgs({
-      args: argv,
+      args: cliArgs,
       allowPositionals: true,
       strict: true,
-      options: {
-        help: { type: 'boolean', short: 'h' },
-        version: { type: 'boolean', short: 'v' },
-        server: { type: 'string', short: 's' },
-        out: { type: 'string', short: 'o' },
-        lock: { type: 'string', short: 'l' },
-        mode: { type: 'string', short: 'm' },
-        json: { type: 'boolean' },
-      },
+      options: CLI_PARSE_OPTIONS,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -408,8 +430,16 @@ export function runCli(argv: string[], io: CliIo = DEFAULT_IO): number {
       }
 
       case 'wrap': {
-        io.stdout('Command "wrap" proxy transport is scheduled for Gate 2.\n');
-        return 0;
+        const cmdTokens =
+          passthroughArgs.length > 0 ? passthroughArgs : positionals.slice(1);
+        if (cmdTokens.length === 0) {
+          io.stderr(
+            'Missing upstream command for "mcp-guard wrap". Usage: mcp-guard wrap [options] -- <command> [args...]\n',
+          );
+          return 1;
+        }
+        io.stderr('Use runCliAsync() to execute the asynchronous stdio proxy.\n');
+        return 1;
       }
 
       default: {
@@ -428,6 +458,72 @@ export function runCli(argv: string[], io: CliIo = DEFAULT_IO): number {
   }
 }
 
+export async function runCliAsync(argv: string[], io: CliIo = DEFAULT_IO): Promise<number> {
+  const { cliArgs, passthroughArgs } = splitDoubleDash(argv);
+
+  let parsedArgs: ReturnType<typeof parseArgs>;
+  try {
+    parsedArgs = parseArgs({
+      args: cliArgs,
+      allowPositionals: true,
+      strict: true,
+      options: CLI_PARSE_OPTIONS,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    io.stderr(`Argument error: ${msg}\n\n${HELP_TEXT}`);
+    return 1;
+  }
+
+  const { values, positionals } = parsedArgs;
+  if (
+    !values.version &&
+    !values.help &&
+    positionals[0] === 'wrap'
+  ) {
+    try {
+      const cmdTokens =
+        passthroughArgs.length > 0 ? passthroughArgs : positionals.slice(1);
+      const childCmd = cmdTokens[0];
+      if (!childCmd) {
+        io.stderr(
+          'Missing upstream command for "mcp-guard wrap". Usage: mcp-guard wrap [options] -- <command> [args...]\n',
+        );
+        return 1;
+      }
+
+      const mode = parseMode(values.mode);
+      const serverId =
+        typeof values.server === 'string' && values.server.trim().length > 0
+          ? values.server.trim()
+          : path.basename(childCmd);
+      const lockfile =
+        typeof values.lock === 'string' && values.lock.trim().length > 0
+          ? loadLockfile(values.lock.trim())
+          : undefined;
+      const auditFilePath =
+        typeof values['audit-file'] === 'string' && values['audit-file'].trim().length > 0
+          ? values['audit-file'].trim()
+          : undefined;
+
+      return await runStdioProxy({
+        command: childCmd,
+        args: cmdTokens.slice(1),
+        serverId,
+        mode,
+        ...(lockfile !== undefined ? { lockfile } : {}),
+        ...(auditFilePath !== undefined ? { auditFilePath } : {}),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      io.stderr(`[mcp-guard] Error: ${message}\n`);
+      return 1;
+    }
+  }
+
+  return runCli(argv, io);
+}
+
 function isExecutedDirectly(): boolean {
   const entryArg = process.argv[1];
   if (!entryArg) {
@@ -443,5 +539,15 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  process.exitCode = runCli(process.argv.slice(2));
+  runCliAsync(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[mcp-guard] Fatal error: ${msg}\n`);
+      process.exitCode = 1;
+    });
 }
+
+export * from './stdioProxy.js';

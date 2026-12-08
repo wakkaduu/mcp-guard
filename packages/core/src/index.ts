@@ -9,3 +9,4 @@ export * from './unicodeScanner.js';
 export * from './manifestScanner.js';
 export * from './argumentFirewall.js';
 export * from './engine.js';
+export * from './proxy/index.js';

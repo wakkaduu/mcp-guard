@@ -17,6 +17,9 @@ import {
 } from './unicodeTables.js';
 
 export const MAX_UNICODE_SCAN_DEPTH = 32;
+const MAX_DIAGNOSTIC_CHARS = 512;
+const MAX_CODEPOINTS_REPORTED = 32;
+const TRUNCATION_SUFFIX = '...[truncated]';
 
 const WORD_TOKEN_RE = /[\p{L}\p{M}]+/gu;
 
@@ -104,17 +107,62 @@ function detectConfusableProseScript(ch: string): string | null {
   return null;
 }
 
+function truncateDiagnostic(text: string, maxChars = MAX_DIAGNOSTIC_CHARS): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  return `${text.slice(0, maxChars - TRUNCATION_SUFFIX.length)}${TRUNCATION_SUFFIX}`;
+}
+
+function truncateEvidenceStrings(
+  record: Record<string, unknown>,
+  depth = 0,
+): Record<string, unknown> {
+  if (depth > 8) {
+    return {};
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(record).slice(0, 32)) {
+    const val = record[key];
+    if (typeof val === 'string') {
+      out[key] = truncateDiagnostic(val);
+    } else if (Array.isArray(val)) {
+      out[key] = val.slice(0, MAX_CODEPOINTS_REPORTED).map((item) =>
+        typeof item === 'string'
+          ? truncateDiagnostic(item)
+          : typeof item === 'object' && item !== null
+            ? truncateEvidenceStrings(item as Record<string, unknown>, depth + 1)
+            : item,
+      );
+    } else if (typeof val === 'object' && val !== null) {
+      out[key] = truncateEvidenceStrings(val as Record<string, unknown>, depth + 1);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
 function finalizeUnicodeFinding(finding: SecurityFinding): SecurityFinding {
-  const safeMessage = redactSecrets(finding.message);
+  const safeMessage = truncateDiagnostic(redactSecrets(finding.message));
   const safeRevealed =
-    finding.revealedText !== undefined ? redactSecrets(finding.revealedText) : undefined;
+    finding.revealedText !== undefined
+      ? truncateDiagnostic(redactSecrets(finding.revealedText))
+      : undefined;
   const safeEvidence =
-    finding.evidence !== undefined ? redactSecretsInRecord(finding.evidence) : undefined;
+    finding.evidence !== undefined
+      ? truncateEvidenceStrings(redactSecretsInRecord(finding.evidence))
+      : undefined;
+  const safeCodePoints =
+    finding.codePoints !== undefined
+      ? finding.codePoints.slice(0, MAX_CODEPOINTS_REPORTED)
+      : undefined;
 
   return {
     ...finding,
     message: safeMessage,
     ...(safeRevealed !== undefined ? { revealedText: safeRevealed } : {}),
+    ...(safeCodePoints !== undefined ? { codePoints: safeCodePoints } : {}),
     ...(safeEvidence !== undefined ? { evidence: safeEvidence } : {}),
   };
 }
