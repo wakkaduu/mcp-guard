@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import {
+  DEFAULT_SEMANTIC_BUDGET_MS,
   McpLockfileV1Schema,
   McpToolSchema,
   ToolsCallRequestSchema,
+  mergeSemanticStatus,
+  semanticObservationScope,
   type AuditLogStore,
   type EngineMode,
   type InspectionResult,
@@ -10,6 +13,8 @@ import {
   type McpLockfileV1,
   type McpProxyInterceptor,
   type McpTool,
+  type SemanticObservation,
+  type SemanticStatusLabel,
   type ToolCallInput,
   type Verdict,
 } from '@mcp-guard/core';
@@ -19,7 +24,7 @@ import {
   DEFAULT_MAX_UPSTREAM_BODY_BYTES,
   readBoundedBodyText,
 } from './bodyLimit.js';
-import { createInspectedSseStream } from './sseParser.js';
+import { createInspectedSseStream, primeReadableStream } from './sseParser.js';
 import {
   DEFAULT_UPSTREAM_TIMEOUT_MS,
   SsrfBlockedError,
@@ -40,6 +45,64 @@ export interface ProxyRoutesConfig {
   defaultMode?: EngineMode;
   maxBodyBytes?: number;
   upstreamTimeoutMs?: number;
+  /** Token bucket guarding `/api/inspect` (default: 30 requests per minute, burst 30). */
+  inspectRateLimit?: { capacity?: number; refillPerMinute?: number; now?: () => number };
+  /** Max wait for the first inspected SSE event before flushing headers (default 6000 ms). */
+  ssePrimeTimeoutMs?: number;
+}
+
+export const SEMANTIC_STATUS_HEADER = 'x-mcp-guard-semantic';
+export const DEFAULT_INSPECT_RATE_LIMIT_PER_MINUTE = 30;
+export const DEFAULT_SSE_PRIME_TIMEOUT_MS = DEFAULT_SEMANTIC_BUDGET_MS + 1_000;
+
+/**
+ * Process-wide token bucket. `/api/inspect` is unauthenticated and every call can spend
+ * third-party LLM quota, so the limit is global (it protects the shared provider quota),
+ * not per client.
+ */
+export class TokenBucket {
+  private tokens: number;
+  private lastRefill: number;
+  private readonly capacity: number;
+  private readonly refillPerMs: number;
+  private readonly now: () => number;
+
+  constructor(capacity: number, refillPerMinute: number, now: () => number = Date.now) {
+    this.capacity = Math.max(1, capacity);
+    this.refillPerMs = Math.max(0, refillPerMinute) / 60_000;
+    this.now = now;
+    this.tokens = this.capacity;
+    this.lastRefill = now();
+  }
+
+  /** Takes one token; returns 0 on success or the seconds to wait before retrying. */
+  public tryTake(): number {
+    const now = this.now();
+    this.tokens = Math.min(this.capacity, this.tokens + (now - this.lastRefill) * this.refillPerMs);
+    this.lastRefill = now;
+    if (this.tokens >= 1) {
+      this.tokens -= 1;
+      return 0;
+    }
+    if (this.refillPerMs === 0) {
+      return 60;
+    }
+    return Math.max(1, Math.ceil((1 - this.tokens) / this.refillPerMs / 1000));
+  }
+}
+
+/** Collects Layer 2 outcomes for one HTTP exchange. */
+function createSemanticCollector(): {
+  observe: (observation: SemanticObservation) => void;
+  status: () => SemanticStatusLabel;
+} {
+  let status: SemanticStatusLabel = 'skipped';
+  return {
+    observe: (observation) => {
+      status = mergeSemanticStatus(status, observation.status);
+    },
+    status: () => status,
+  };
 }
 
 function mergeVerdict(a: Verdict, b: Verdict): Verdict {
@@ -214,6 +277,29 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
   const allowCustomServerId = config.allowCustomServerId ?? false;
   const upstreamTimeoutMs = config.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
   const defaultMode = config.defaultMode ?? 'enforce';
+  const ssePrimeTimeoutMs = config.ssePrimeTimeoutMs ?? DEFAULT_SSE_PRIME_TIMEOUT_MS;
+  const inspectBucket = new TokenBucket(
+    config.inspectRateLimit?.capacity ?? DEFAULT_INSPECT_RATE_LIMIT_PER_MINUTE,
+    config.inspectRateLimit?.refillPerMinute ?? DEFAULT_INSPECT_RATE_LIMIT_PER_MINUTE,
+    config.inspectRateLimit?.now,
+  );
+
+  // Every proxy/inspect response states what Layer 2 did; default when nothing ran
+  const ensureSemanticHeader = async (
+    c: { res: Response },
+    next: () => Promise<void>,
+  ): Promise<void> => {
+    await next();
+    if (!c.res.headers.has(SEMANTIC_STATUS_HEADER)) {
+      try {
+        c.res.headers.set(SEMANTIC_STATUS_HEADER, 'skipped');
+      } catch {
+        // Immutable headers: leave as-is
+      }
+    }
+  };
+  router.use('/proxy/mcp', ensureSemanticHeader);
+  router.use('/inspect', ensureSemanticHeader);
 
   // Streamable HTTP reverse proxy: POST / GET / DELETE /api/proxy/mcp
   router.all('/proxy/mcp', async (c) => {
@@ -336,7 +422,11 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
           return c.json({ error: 'Upstream returned empty SSE stream' }, 502);
         }
 
-        const sseStream = createInspectedSseStream(
+        // Layer 1 + Layer 2 run per SSE event, in order, via the async interceptor
+        const semantic = createSemanticCollector();
+        let serverVerdict: Verdict = 'ALLOW';
+        let firstEventInspected = false;
+        const inspectedStream = createInspectedSseStream(
           upstreamRes.body,
           config.interceptor,
           {
@@ -344,10 +434,33 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
             transport: 'http',
             mode,
             requestScope,
+            signal: c.req.raw.signal,
             ...(config.lockfile !== undefined ? { lockfile: config.lockfile } : {}),
           },
-          { targetUrl, allowLocalhost },
+          {
+            targetUrl,
+            allowLocalhost,
+            onSemantic: semantic.observe,
+            onDecision: (decision) => {
+              firstEventInspected = true;
+              serverVerdict = mergeVerdict(serverVerdict, decision.verdict);
+            },
+          },
         );
+
+        // Read ahead to the first inspected event so the headers reflect it
+        let sseStream: ReadableStream<Uint8Array>;
+        try {
+          sseStream = await primeReadableStream(
+            inspectedStream,
+            () => firstEventInspected,
+            ssePrimeTimeoutMs,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          c.header('x-mcp-guard-verdict', 'BLOCK');
+          return c.json({ error: `Upstream SSE stream failed: ${msg}` }, 502);
+        }
 
         const syntheticPrefix =
           clientDecision.immediateErrorResponses &&
@@ -364,7 +477,8 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
         const respHeaders = new Headers({
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
-          'x-mcp-guard-verdict': clientDecision.verdict,
+          'x-mcp-guard-verdict': mergeVerdict(clientDecision.verdict, serverVerdict),
+          [SEMANTIC_STATUS_HEADER]: semantic.status(),
         });
         if (upstreamSessionId) {
           respHeaders.set('mcp-session-id', upstreamSessionId);
@@ -407,20 +521,21 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
         upstreamContentType.includes('application/json') ||
         (upstreamRes.status >= 200 && upstreamRes.status < 300)
       ) {
-        const serverDecision = await config.interceptor.interceptServerMessageAsync(
-          upstreamBody.text,
-          {
+        const semantic = createSemanticCollector();
+        const serverDecision = await semanticObservationScope.run(semantic.observe, () =>
+          config.interceptor.interceptServerMessageAsync(upstreamBody.text, {
             serverId,
             transport: 'http',
             mode,
             requestScope,
             signal: c.req.raw.signal,
             ...(config.lockfile !== undefined ? { lockfile: config.lockfile } : {}),
-          },
+          }),
         );
 
         const finalVerdict = mergeVerdict(clientDecision.verdict, serverDecision.verdict);
         c.header('x-mcp-guard-verdict', finalVerdict);
+        c.header(SEMANTIC_STATUS_HEADER, semantic.status());
 
         // Fail-closed on malformed JSON from upstream in enforce mode
         const isParseFail =
@@ -454,6 +569,7 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
             headers: {
               'content-type': 'application/json; charset=utf-8',
               'x-mcp-guard-verdict': finalVerdict,
+              [SEMANTIC_STATUS_HEADER]: semantic.status(),
               ...(upstreamSessionId ? { 'mcp-session-id': upstreamSessionId } : {}),
             },
           },
@@ -466,6 +582,7 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
         headers: {
           'content-type': upstreamRes.headers.get('content-type') ?? 'text/plain; charset=utf-8',
           'x-mcp-guard-verdict': clientDecision.verdict,
+          [SEMANTIC_STATUS_HEADER]: 'skipped',
           ...(upstreamSessionId ? { 'mcp-session-id': upstreamSessionId } : {}),
         },
       });
@@ -506,6 +623,7 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
     const upstreamContentType = (upstreamRes.headers.get('content-type') ?? '').toLowerCase();
 
     if (method === 'GET' && upstreamContentType.includes('text/event-stream') && upstreamRes.body) {
+      // Long-lived stream: headers flush immediately; events still get Layer 1 + Layer 2
       const sseStream = createInspectedSseStream(
         upstreamRes.body,
         config.interceptor,
@@ -514,6 +632,7 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
           transport: 'http',
           mode,
           requestScope,
+          signal: c.req.raw.signal,
           ...(config.lockfile !== undefined ? { lockfile: config.lockfile } : {}),
         },
         { targetUrl, allowLocalhost },
@@ -523,6 +642,7 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache',
         'x-mcp-guard-verdict': 'ALLOW',
+        [SEMANTIC_STATUS_HEADER]: 'skipped',
       });
       if (upstreamSessionId) {
         respHeaders.set('mcp-session-id', upstreamSessionId);
@@ -546,6 +666,7 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
       status: upstreamRes.status,
       headers: {
         'x-mcp-guard-verdict': 'ALLOW',
+        [SEMANTIC_STATUS_HEADER]: 'skipped',
         ...(upstreamRes.headers.get('content-type')
           ? { 'content-type': upstreamRes.headers.get('content-type')! }
           : {}),
@@ -556,6 +677,19 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
 
   // Direct stateless/stateful inspection endpoint: POST /api/inspect
   router.post('/inspect', async (c) => {
+    const retryAfterSec = inspectBucket.tryTake();
+    if (retryAfterSec > 0) {
+      c.header('retry-after', String(retryAfterSec));
+      return c.json(
+        {
+          error: 'Too Many Requests: /api/inspect is limited to protect semantic provider quota',
+          code: 'RATE_LIMITED',
+          retryAfterSec,
+        },
+        429,
+      );
+    }
+
     const bodyRead = await readBoundedBodyText(c.req.raw, maxBodyBytes);
     if (!bodyRead.ok) {
       return c.json({ error: 'Payload Too Large', maxBytes: bodyRead.maxBytes }, 413);
@@ -646,14 +780,18 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
     }
 
     let result: InspectionResult;
+    const semantic = createSemanticCollector();
     if (targetPayload.kind === 'tools_list') {
-      result = await config.engine.inspectToolsListAsync(serverId, targetPayload.tools, {
-        mode,
-        enableSemantic,
-        signal: c.req.raw.signal,
-        ...(lockfile !== undefined ? { lockfile } : {}),
-        ...(knownServers !== undefined ? { knownServers } : {}),
-      });
+      const tools = targetPayload.tools;
+      result = await semanticObservationScope.run(semantic.observe, () =>
+        config.engine.inspectToolsListAsync(serverId, tools, {
+          mode,
+          enableSemantic,
+          signal: c.req.raw.signal,
+          ...(lockfile !== undefined ? { lockfile } : {}),
+          ...(knownServers !== undefined ? { knownServers } : {}),
+        }),
+      );
 
       config.auditStore.record({
         transport: 'inspect',
@@ -692,6 +830,7 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
     }
 
     c.header('x-mcp-guard-verdict', result.verdict);
+    c.header(SEMANTIC_STATUS_HEADER, semantic.status());
     return c.json(result, 200);
   });
 

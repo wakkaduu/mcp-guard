@@ -1,8 +1,10 @@
 import net from 'node:net';
 import {
   MCP_GUARD_ERR_TOOLS_LIST_BLOCKED,
+  semanticObservationScope,
   type InterceptContext,
   type McpProxyInterceptor,
+  type SemanticObservation,
   type ServerInterceptDecision,
 } from '@mcp-guard/core';
 import { validateIpAddress } from './ssrfGuard.js';
@@ -14,6 +16,24 @@ export interface SseTransformerOptions {
   targetUrl?: URL;
   allowLocalhost?: boolean;
   onDecision?: (decision: ServerInterceptDecision) => void;
+  /** Receives Layer 2 outcomes for every inspected `tools/list` event. */
+  onSemantic?: (observation: SemanticObservation) => void;
+}
+
+/** A parsed SSE data event whose JSON-RPC payload still needs (async) inspection. */
+interface PendingSseEvent {
+  rawData: string;
+  eventType: string | undefined;
+  eventId: string | undefined;
+  retry: string | undefined;
+  leadingComments: string;
+}
+
+type SseSegment = string | PendingSseEvent;
+
+interface ParsedSegments {
+  segments: SseSegment[];
+  inspectedEvents: number;
 }
 
 function sanitizeSseHeaderValue(val: string): string {
@@ -112,6 +132,7 @@ export class SseStreamInspector {
   private readonly targetUrl: URL | undefined;
   private readonly allowLocalhost: boolean;
   private readonly onDecision: ((decision: ServerInterceptDecision) => void) | undefined;
+  private readonly onSemantic: ((observation: SemanticObservation) => void) | undefined;
   private readonly decoder = new TextDecoder('utf-8');
 
   private lineBuffer = '';
@@ -135,21 +156,28 @@ export class SseStreamInspector {
     this.targetUrl = options.targetUrl;
     this.allowLocalhost = options.allowLocalhost ?? false;
     this.onDecision = options.onDecision;
+    this.onSemantic = options.onSemantic;
   }
 
-  public pushChunk(chunk: Uint8Array): { output: string; inspectedEvents: number } {
+  /**
+   * Parses a chunk synchronously, then inspects its complete data events strictly in
+   * order through the async interceptor (Layer 1 + Layer 2). Callers must await each
+   * call before pushing the next chunk; `ReadableStream.pull` guarantees that.
+   */
+  public async pushChunk(chunk: Uint8Array): Promise<{ output: string; inspectedEvents: number }> {
     const text = this.decoder.decode(chunk, { stream: true });
-    return this.processDecodedText(text);
+    const parsed = this.processDecodedText(text);
+    return { output: await this.resolveSegments(parsed.segments), inspectedEvents: parsed.inspectedEvents };
   }
 
-  public flush(): { output: string; inspectedEvents: number } {
+  public async flush(): Promise<{ output: string; inspectedEvents: number }> {
     const tail = this.decoder.decode();
-    let out = '';
+    const segments: SseSegment[] = [];
     let count = 0;
 
     if (tail.length > 0) {
       const res = this.processDecodedText(tail);
-      out += res.output;
+      segments.push(...res.segments);
       count += res.inspectedEvents;
     }
 
@@ -165,12 +193,47 @@ export class SseStreamInspector {
       (this.dataLines.length > 0 || this.commentLines.length > 0)
     ) {
       const dispatched = this.dispatchCurrentEvent();
-      out += dispatched.output;
+      segments.push(dispatched.segment);
       count += dispatched.inspected ? 1 : 0;
     }
 
     this.resetEventState();
-    return { output: out, inspectedEvents: count };
+    return { output: await this.resolveSegments(segments), inspectedEvents: count };
+  }
+
+  private async resolveSegments(segments: SseSegment[]): Promise<string> {
+    let out = '';
+    for (const segment of segments) {
+      out += typeof segment === 'string' ? segment : await this.inspectPendingEvent(segment);
+    }
+    return out;
+  }
+
+  private async inspectPendingEvent(pending: PendingSseEvent): Promise<string> {
+    const run = () => this.interceptor.interceptServerMessageAsync(pending.rawData, this.context);
+    const decision = this.onSemantic
+      ? await semanticObservationScope.run(this.onSemantic, run)
+      : await run();
+    this.onDecision?.(decision);
+
+    if (decision.action === 'drop' || decision.outputMessage === undefined) {
+      return pending.leadingComments;
+    }
+
+    const serializedData =
+      typeof decision.outputMessage === 'string'
+        ? decision.outputMessage
+        : JSON.stringify(decision.outputMessage);
+
+    return (
+      pending.leadingComments +
+      serializeSseEvent({
+        ...(pending.eventType !== undefined ? { eventType: pending.eventType } : {}),
+        ...(pending.eventId !== undefined ? { eventId: pending.eventId } : {}),
+        ...(pending.retry !== undefined ? { retry: pending.retry } : {}),
+        data: serializedData,
+      })
+    );
   }
 
   private resetEventState(): void {
@@ -183,8 +246,8 @@ export class SseStreamInspector {
     this.discardingOversizedEvent = false;
   }
 
-  private processDecodedText(text: string): { output: string; inspectedEvents: number } {
-    let output = '';
+  private processDecodedText(text: string): ParsedSegments {
+    const segments: SseSegment[] = [];
     let inspectedEvents = 0;
 
     let incoming = text;
@@ -221,14 +284,14 @@ export class SseStreamInspector {
             continue;
           }
           const dispatched = this.dispatchCurrentEvent();
-          output += dispatched.output;
+          segments.push(dispatched.segment);
           if (dispatched.inspected) {
             inspectedEvents++;
           }
         } else {
           const errFrame = this.consumeLine(line);
           if (errFrame !== null) {
-            output += errFrame;
+            segments.push(errFrame);
             inspectedEvents++;
           }
         }
@@ -242,7 +305,7 @@ export class SseStreamInspector {
         this.lineBuffer = '';
         if (!this.discardingOversizedEvent) {
           this.discardingOversizedEvent = true;
-          output += this.buildOversizedErrorSseFrame();
+          segments.push(this.buildOversizedErrorSseFrame());
           inspectedEvents++;
         }
       } else {
@@ -250,7 +313,7 @@ export class SseStreamInspector {
       }
     }
 
-    return { output, inspectedEvents };
+    return { segments, inspectedEvents };
   }
 
   private consumeLine(line: string): string | null {
@@ -326,12 +389,12 @@ export class SseStreamInspector {
     });
   }
 
-  private dispatchCurrentEvent(): { output: string; inspected: boolean } {
+  private dispatchCurrentEvent(): { segment: SseSegment; inspected: boolean } {
     if (this.dataLines.length === 0) {
       const commentOut =
         this.commentLines.length > 0 ? `${this.commentLines.join('\n')}\n\n` : '';
       this.resetEventState();
-      return { output: commentOut, inspected: false };
+      return { segment: commentOut, inspected: false };
     }
 
     const rawData = this.dataLines.join('\n');
@@ -384,7 +447,7 @@ export class SseStreamInspector {
         });
         this.onDecision?.(decision);
         return {
-          output:
+          segment:
             leadingComments +
             serializeSseEvent({
               eventType: 'message',
@@ -396,7 +459,7 @@ export class SseStreamInspector {
       }
 
       return {
-        output:
+        segment:
           leadingComments +
           serializeSseEvent({
             eventType,
@@ -408,27 +471,9 @@ export class SseStreamInspector {
       };
     }
 
-    const decision = this.interceptor.interceptServerMessage(rawData, this.context);
-    this.onDecision?.(decision);
-
-    if (decision.action === 'drop' || decision.outputMessage === undefined) {
-      return { output: leadingComments, inspected: true };
-    }
-
-    const serializedData =
-      typeof decision.outputMessage === 'string'
-        ? decision.outputMessage
-        : JSON.stringify(decision.outputMessage);
-
+    // JSON-RPC payload: inspected asynchronously (Layer 1 + Layer 2) in stream order
     return {
-      output:
-        leadingComments +
-        serializeSseEvent({
-          ...(eventType !== undefined ? { eventType } : {}),
-          ...(eventId !== undefined ? { eventId } : {}),
-          ...(retry !== undefined ? { retry } : {}),
-          data: serializedData,
-        }),
+      segment: { rawData, eventType, eventId, retry, leadingComments },
       inspected: true,
     };
   }
@@ -460,7 +505,7 @@ export function createInspectedSseStream(
           const { done, value } = await reader.read();
           if (done) {
             streamEnded = true;
-            const flushed = inspector.flush();
+            const flushed = await inspector.flush();
             if (flushed.output.length > 0) {
               controller.enqueue(encoder.encode(flushed.output));
             }
@@ -468,7 +513,7 @@ export function createInspectedSseStream(
             controller.close();
             return;
           }
-          const processed = inspector.pushChunk(value);
+          const processed = await inspector.pushChunk(value);
           if (processed.output.length > 0) {
             controller.enqueue(encoder.encode(processed.output));
             return;
@@ -492,6 +537,79 @@ export function createInspectedSseStream(
         } catch {
           // Ignore cancel error
         }
+      }
+    },
+  });
+}
+
+type StreamReadResult = Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>>;
+
+/**
+ * Reads ahead on an inspected SSE stream until `isReady()` (typically: the first data
+ * event has been inspected), EOF, or `timeoutMs`, then returns a stream that replays the
+ * buffered chunks before continuing. Lets a request-scoped SSE response carry accurate
+ * verdict/semantic headers without delaying long-lived streams indefinitely.
+ */
+export async function primeReadableStream(
+  source: ReadableStream<Uint8Array>,
+  isReady: () => boolean,
+  timeoutMs: number,
+): Promise<ReadableStream<Uint8Array>> {
+  const reader = source.getReader();
+  const buffered: Uint8Array[] = [];
+  let ended = false;
+  let pending: Promise<StreamReadResult> | null = null;
+  const deadline = Date.now() + timeoutMs;
+
+  while (!ended && !isReady()) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      break;
+    }
+    const read = reader.read();
+    // Keep a handler attached so a later rejection is never reported as unhandled
+    read.catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), remaining);
+    });
+    const winner = await Promise.race([read, timeout]);
+    clearTimeout(timer);
+    if (winner === 'timeout') {
+      pending = read;
+      break;
+    }
+    if (winner.done) {
+      ended = true;
+    } else {
+      buffered.push(winner.value);
+    }
+  }
+
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of buffered) {
+        controller.enqueue(chunk);
+      }
+      if (ended) {
+        controller.close();
+      }
+    },
+    async pull(controller) {
+      const next = pending ?? reader.read();
+      pending = null;
+      const res = await next;
+      if (res.done) {
+        controller.close();
+      } else {
+        controller.enqueue(res.value);
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // Ignore cancel error
       }
     },
   });

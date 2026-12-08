@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { inspectToolCallArguments } from './argumentFirewall.js';
 import {
   CanonicalizationError,
@@ -18,7 +19,10 @@ import type {
 } from './schemas/findings.js';
 import type { McpLockfileV1 } from './schemas/lockfile.js';
 import type { McpTool } from './schemas/mcp.js';
-import type { SemanticClassifier } from './semantic/classifier.js';
+import type {
+  SemanticClassificationResult,
+  SemanticClassifier,
+} from './semantic/classifier.js';
 import {
   scanToolCallUnicode,
   scanToolsListUnicode,
@@ -33,6 +37,12 @@ export interface McpGuardEngineOptions {
   knownServers?: Record<string, McpTool[]>;
   maxDepth?: number;
   semanticClassifier?: SemanticClassifier;
+  /** Max uncached tools sent to the Layer 2 LLM per inspection (default 20). */
+  maxSemanticToolsPerRequest?: number;
+  /** Total wall-clock budget for Layer 2 per inspection in ms (default 5000). */
+  semanticBudgetMs?: number;
+  /** Max concurrent Layer 2 classifications per inspection (default 4). */
+  semanticConcurrency?: number;
 }
 
 export interface InspectToolsListContext {
@@ -43,7 +53,14 @@ export interface InspectToolsListContext {
   semanticClassifier?: SemanticClassifier;
   enableSemantic?: boolean;
   signal?: AbortSignal;
+  maxSemanticToolsPerRequest?: number;
+  semanticBudgetMs?: number;
+  semanticConcurrency?: number;
 }
+
+export const DEFAULT_MAX_SEMANTIC_TOOLS_PER_REQUEST = 20;
+export const DEFAULT_SEMANTIC_BUDGET_MS = 5_000;
+export const DEFAULT_SEMANTIC_CONCURRENCY = 4;
 
 export interface InspectToolCallContext {
   mode?: EngineMode;
@@ -57,6 +74,43 @@ export interface SemanticInspectionMetadata {
   cached: boolean;
   degraded: boolean;
   reason?: string;
+  /** Uncached tools left unclassified because of the per-request tool cap. */
+  skippedOverCap?: number;
+  /** Tools left unclassified because the total semantic budget ran out. */
+  skippedBudget?: number;
+}
+
+/** Coarse Layer 2 outcome for one inspection, surfaced as `x-mcp-guard-semantic`. */
+export type SemanticStatusLabel = 'ok' | 'cached' | 'degraded' | 'skipped';
+
+export interface SemanticObservation {
+  serverId: string;
+  status: SemanticStatusLabel;
+  metadata: SemanticInspectionMetadata;
+}
+
+/**
+ * Request-scoped observer for Layer 2 outcomes. Transports run interception inside
+ * `semanticObservationScope.run(listener, ...)` to learn what Layer 2 did without
+ * threading extra fields through the interceptor.
+ */
+export const semanticObservationScope = new AsyncLocalStorage<
+  (observation: SemanticObservation) => void
+>();
+
+const SEMANTIC_STATUS_RANK: Readonly<Record<SemanticStatusLabel, number>> = {
+  skipped: 0,
+  cached: 1,
+  ok: 2,
+  degraded: 3,
+};
+
+/** Combines statuses across several inspections; the most notable one wins. */
+export function mergeSemanticStatus(
+  a: SemanticStatusLabel,
+  b: SemanticStatusLabel,
+): SemanticStatusLabel {
+  return SEMANTIC_STATUS_RANK[a] >= SEMANTIC_STATUS_RANK[b] ? a : b;
 }
 
 export interface InspectionResult {
@@ -129,6 +183,9 @@ export class McpGuardEngine {
   private readonly knownServers: Record<string, McpTool[]>;
   private readonly maxDepth: number | undefined;
   public readonly semanticClassifier: SemanticClassifier | undefined;
+  private readonly maxSemanticToolsPerRequest: number;
+  private readonly semanticBudgetMs: number;
+  private readonly semanticConcurrency: number;
 
   constructor(options: McpGuardEngineOptions = {}) {
     this.defaultMode = options.mode ?? 'enforce';
@@ -144,6 +201,10 @@ export class McpGuardEngine {
     }
     this.maxDepth = options.maxDepth;
     this.semanticClassifier = options.semanticClassifier;
+    this.maxSemanticToolsPerRequest =
+      options.maxSemanticToolsPerRequest ?? DEFAULT_MAX_SEMANTIC_TOOLS_PER_REQUEST;
+    this.semanticBudgetMs = options.semanticBudgetMs ?? DEFAULT_SEMANTIC_BUDGET_MS;
+    this.semanticConcurrency = options.semanticConcurrency ?? DEFAULT_SEMANTIC_CONCURRENCY;
   }
 
   public setLockfile(lockfile: McpLockfileV1 | undefined): void {
@@ -298,67 +359,114 @@ export class McpGuardEngine {
 
   /**
    * Runs Layer 1 deterministic `inspectToolsList(...)` first, then optionally runs
-   * Layer 2 `SemanticClassifier` on non-blocked tools (skipping tools already pinned
-   * and unchanged in `mcp-lock.json` unless already cached), merging findings and
-   * recalculating `verdict` and `riskScore`.
+   * Layer 2 `SemanticClassifier` (skipping tools already pinned and unchanged in
+   * `mcp-lock.json` unless cached), merging findings and recalculating `verdict` and
+   * `riskScore`.
+   *
+   * Layer 2 is bounded per inspection: at most `maxSemanticToolsPerRequest` uncached
+   * tools reach the LLM (cache hits are free and always used), classifications run
+   * `semanticConcurrency` at a time, and the whole pass stops after `semanticBudgetMs`.
+   * Provider outages and budget exhaustion degrade gracefully to Layer 1 only; tools
+   * skipped by the cap raise a LOW coverage finding because the caller controls the count.
    */
   public async inspectToolsListAsync(
     serverId: string,
     tools: McpTool[],
     context: InspectToolsListContext = {},
   ): Promise<InspectionResult> {
+    const { result, freshClassifications } = await this.runSemanticInspection(
+      serverId,
+      tools,
+      context,
+    );
+
+    const meta = result.semantic;
+    const status: SemanticStatusLabel =
+      meta === undefined
+        ? 'skipped'
+        : meta.degraded
+          ? 'degraded'
+          : !meta.executed
+            ? 'skipped'
+            : freshClassifications > 0
+              ? 'ok'
+              : 'cached';
+
+    const observer = semanticObservationScope.getStore();
+    if (observer !== undefined && meta !== undefined) {
+      try {
+        observer({ serverId, status, metadata: meta });
+      } catch {
+        // Observers must never break inspection
+      }
+    }
+
+    return result;
+  }
+
+  private async runSemanticInspection(
+    serverId: string,
+    tools: McpTool[],
+    context: InspectToolsListContext,
+  ): Promise<{ result: InspectionResult; freshClassifications: number }> {
     const start = performance.now();
     const mode = context.mode ?? this.defaultMode;
     const layer1 = this.inspectToolsList(serverId, tools, context);
     const classifier = context.semanticClassifier ?? this.semanticClassifier;
 
-    if (context.enableSemantic === false) {
-      return {
+    const notExecuted = (reason: string): { result: InspectionResult; freshClassifications: number } => ({
+      result: {
         ...layer1,
         semantic: {
           executed: false,
           provider: 'none',
           cached: false,
           degraded: false,
-          reason: 'disabled',
+          reason,
         },
-      };
+      },
+      freshClassifications: 0,
+    });
+
+    if (context.enableSemantic === false) {
+      return notExecuted('disabled');
     }
 
     if (!classifier) {
-      return {
-        ...layer1,
-        semantic: {
-          executed: false,
-          provider: 'none',
-          cached: false,
-          degraded: false,
-          reason: 'not_configured',
-        },
-      };
+      return notExecuted('not_configured');
     }
 
-    if (layer1.verdict === 'BLOCK') {
-      return {
-        ...layer1,
-        semantic: {
-          executed: false,
-          provider: 'none',
-          cached: false,
-          degraded: false,
-          reason: 'blocked_by_layer1',
-        },
-      };
+    // Layer 1 already decided (BLOCK in enforce; HIGH/CRITICAL in audit): skip LLM spend
+    const layer1HasHighSeverity = layer1.findings.some(
+      (f) => f.severity === 'HIGH' || f.severity === 'CRITICAL',
+    );
+    if (layer1.verdict === 'BLOCK' || layer1HasHighSeverity) {
+      return notExecuted(mode === 'enforce' ? 'blocked_by_layer1' : 'layer1_high_severity');
     }
+
+    const maxTools = Math.max(
+      0,
+      context.maxSemanticToolsPerRequest ?? this.maxSemanticToolsPerRequest,
+    );
+    const budgetMs = Math.max(1, context.semanticBudgetMs ?? this.semanticBudgetMs);
+    const concurrency = Math.max(1, context.semanticConcurrency ?? this.semanticConcurrency);
+
+    const budgetSignal = AbortSignal.timeout(budgetMs);
+    const signal = context.signal
+      ? AbortSignal.any([context.signal, budgetSignal])
+      : budgetSignal;
 
     const unchangedPinned = new Set(layer1.lockfileDiff?.unchangedTools ?? []);
-    const semanticFindings: SecurityFinding[] = [];
-    const providersUsed = new Set<string>();
     const skipReasons = new Set<string>();
-    let anyExecuted = false;
     let allCached = tools.length > 0;
-    let anyCached = false;
-    let anyDegraded = false;
+
+    interface SemanticJob {
+      tool: McpTool;
+      canonicalSha256: string;
+    }
+    const jobs: SemanticJob[] = [];
+    let uncachedQueued = 0;
+    let skippedOverCap = 0;
 
     for (const tool of tools) {
       let canonicalSha256: string;
@@ -368,17 +476,61 @@ export class McpGuardEngine {
         continue;
       }
 
+      const isCached = classifier.hasCached(canonicalSha256);
+
       // Skip calling external LLM APIs for tools already pinned & unchanged in lockfile (unless cached)
-      if (unchangedPinned.has(tool.name) && !classifier.hasCached(canonicalSha256)) {
+      if (unchangedPinned.has(tool.name) && !isCached) {
         allCached = false;
         skipReasons.add('pinned_in_lockfile');
         continue;
       }
 
-      const res = await classifier.classifyTool(tool, canonicalSha256, {
-        serverId,
-        ...(context.signal !== undefined ? { signal: context.signal } : {}),
-      });
+      if (isCached) {
+        jobs.push({ tool, canonicalSha256 });
+      } else if (uncachedQueued < maxTools) {
+        uncachedQueued++;
+        jobs.push({ tool, canonicalSha256 });
+      } else {
+        skippedOverCap++;
+      }
+    }
+
+    // Bounded worker pool; results are stored by job index so findings stay in tool order
+    const results: Array<SemanticClassificationResult | null> = new Array(jobs.length).fill(null);
+    let nextJob = 0;
+    const worker = async (): Promise<void> => {
+      while (nextJob < jobs.length) {
+        const idx = nextJob++;
+        const job = jobs[idx]!;
+        if (signal.aborted && !classifier.hasCached(job.canonicalSha256)) {
+          results[idx] = null;
+          continue;
+        }
+        results[idx] = await classifier.classifyTool(job.tool, job.canonicalSha256, {
+          serverId,
+          signal,
+        });
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, jobs.length) }, () => worker()),
+    );
+
+    const semanticFindings: SecurityFinding[] = [];
+    const providersUsed = new Set<string>();
+    let anyExecuted = false;
+    let anyCached = false;
+    let anyDegraded = false;
+    let skippedBudget = 0;
+    let freshClassifications = 0;
+
+    for (const res of results) {
+      if (res === null || res.reason === 'semantic_budget_exceeded') {
+        skippedBudget++;
+        allCached = false;
+        anyDegraded = true;
+        continue;
+      }
 
       if (!res.skipped) {
         anyExecuted = true;
@@ -389,6 +541,7 @@ export class McpGuardEngine {
           anyCached = true;
         } else {
           allCached = false;
+          freshClassifications++;
         }
       } else {
         allCached = false;
@@ -406,6 +559,29 @@ export class McpGuardEngine {
       }
     }
 
+    if (skippedBudget > 0) {
+      skipReasons.add('semantic_budget_exceeded');
+    }
+
+    if (skippedOverCap > 0) {
+      allCached = false;
+      skipReasons.add('tool_cap_exceeded');
+      semanticFindings.push({
+        code: 'TOOL_POISONING_MCP03',
+        severity: 'LOW',
+        layer: 'layer2_semantic',
+        title: `Layer 2 semantic coverage was partial for server "${serverId}"`,
+        message: `${skippedOverCap} of ${tools.length} tool(s) on "${serverId}" were not semantically classified (per-request cap of ${maxTools} uncached tools); they will be classified on later tools/list calls as the cache fills.`,
+        serverId,
+        evidence: {
+          layer: 'semantic',
+          subtype: 'partial_coverage',
+          skippedOverCap,
+          maxSemanticToolsPerRequest: maxTools,
+        },
+      });
+    }
+
     const mergedFindings = [...layer1.findings, ...semanticFindings];
     const riskScore = calculateRiskScore(mergedFindings);
     const verdict = determineVerdict(mergedFindings, mode);
@@ -419,21 +595,28 @@ export class McpGuardEngine {
           ? providerList[0]!
           : 'mixed';
     const reason =
-      !anyExecuted && skipReasons.size > 0 ? Array.from(skipReasons).join(',') : undefined;
+      skipReasons.size > 0 && (!anyExecuted || skippedOverCap > 0 || skippedBudget > 0)
+        ? Array.from(skipReasons).join(',')
+        : undefined;
 
     return {
-      ...layer1,
-      verdict,
-      riskScore,
-      findings: mergedFindings,
-      durationMs,
-      semantic: {
-        executed: anyExecuted,
-        provider: providerLabel,
-        cached: anyExecuted && (allCached || anyCached),
-        degraded: anyDegraded,
-        ...(reason !== undefined ? { reason } : {}),
+      result: {
+        ...layer1,
+        verdict,
+        riskScore,
+        findings: mergedFindings,
+        durationMs,
+        semantic: {
+          executed: anyExecuted,
+          provider: providerLabel,
+          cached: anyExecuted && (allCached || anyCached),
+          degraded: anyDegraded,
+          ...(reason !== undefined ? { reason } : {}),
+          ...(skippedOverCap > 0 ? { skippedOverCap } : {}),
+          ...(skippedBudget > 0 ? { skippedBudget } : {}),
+        },
       },
+      freshClassifications,
     };
   }
 
