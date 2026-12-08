@@ -1,1 +1,112 @@
 @import "tailwindcss";
+
+/*
+ * Swiss Security Workbench
+ * Light only. Hairlines, no shadows, no gradients. Colour is reserved for verdicts.
+ */
+@theme {
+  --color-canvas: #f3f3ee;
+  --color-pane: #ffffff;
+  --color-line: #dcdcd5;
+  --color-track: #eaeae4;
+  --color-ink: #13151a;
+  --color-ink-hover: #262a33;
+  --color-muted: #5f615c;
+
+  /* Dark command surfaces: top rail and code well */
+  --color-rail: #13151a;
+  --color-rail-text: #f4f5f7;
+  --color-rail-muted: #9aa0ab;
+  --color-rail-line: #262a33;
+  --color-rail-chip: #1e222b;
+  --color-code: #16181e;
+  --color-code-text: #e5e7eb;
+  --color-code-gutter: #262a34;
+  --color-code-muted: #8b93a1;
+  --color-live: #34d399;
+
+  --color-block: #c81e1e;
+  --color-block-tint: #fef2f2;
+  --color-warn: #b45309;
+  --color-warn-tint: #fffbeb;
+  --color-allow: #047857;
+  --color-allow-tint: #ecfdf5;
+  --color-block-pill: #fee2e2;
+  --color-allow-pill: #dcfce7;
+  --color-warn-pill: #fef3c7;
+
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono",
+    monospace;
+
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  body {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: var(--color-ink);
+    color: var(--color-pane);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 1px;
+  }
+
+  .code-well ::selection,
+  .code-well::selection {
+    background-color: #3b4458;
+    color: var(--color-code-text);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-line) transparent;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .live-dot {
+      animation: none !important;
+    }
+    *,
+    *::before,
+    *::after {
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@utility label-caps {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+@keyframes live-pulse {
+  0% { box-shadow: 0 0 0 0 rgb(52 211 153 / 0.55); }
+  70% { box-shadow: 0 0 0 6px rgb(52 211 153 / 0); }
+  100% { box-shadow: 0 0 0 0 rgb(52 211 153 / 0); }
+}
+
+.live-dot {
+  animation: live-pulse 1.8s ease-out infinite;
+}
