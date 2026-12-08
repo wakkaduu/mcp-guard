@@ -15,7 +15,7 @@
     "dev": "npm run dev --workspace=@mcp-guard/server & npm run dev --workspace=@mcp-guard/web",
     "build": "npm run build --workspace=@mcp-guard/core && npm run build --workspace=@mcp-guard/cli && npm run build --workspace=@mcp-guard/web && npm run build --workspace=@mcp-guard/server",
     "start": "npm run start --workspace=@mcp-guard/server",
-    "typecheck": "npm run typecheck --workspace=@mcp-guard/core && npm run typecheck --workspace=@mcp-guard/cli && npm run typecheck --workspace=@mcp-guard/server && npm run typecheck --workspace=@mcp-guard/web",
+    "typecheck": "npm run build --workspace=@mcp-guard/core && npm run typecheck --workspace=@mcp-guard/cli && npm run typecheck --workspace=@mcp-guard/server && npm run typecheck --workspace=@mcp-guard/web",
     "test": "vitest run"
   },
   "devDependencies": {

@@ -13,8 +13,11 @@ export const SECURITY_FINDING_CODES = [
 export const SecurityFindingCodeSchema = z.enum(SECURITY_FINDING_CODES);
 export type SecurityFindingCode = z.infer<typeof SecurityFindingCodeSchema>;
 
-export const FindingSeveritySchema = z.enum(['critical', 'high', 'medium', 'low', 'info']);
+export const FindingSeveritySchema = z.enum(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO']);
 export type FindingSeverity = z.infer<typeof FindingSeveritySchema>;
+
+export const VerdictSchema = z.enum(['ALLOW', 'WARN', 'BLOCK']);
+export type Verdict = z.infer<typeof VerdictSchema>;
 
 export const DetectionLayerSchema = z.enum(['layer1_deterministic', 'layer2_semantic']);
 export type DetectionLayer = z.infer<typeof DetectionLayerSchema>;
@@ -27,6 +30,9 @@ export const SecurityFindingSchema = z.object({
   message: z.string().min(1),
   serverId: z.string().optional(),
   toolName: z.string().optional(),
+  fieldPath: z.string().optional(),
+  codePoints: z.array(z.string()).optional(),
+  revealedText: z.string().optional(),
   evidence: z.record(z.unknown()).optional(),
 });
 export type SecurityFinding = z.infer<typeof SecurityFindingSchema>;

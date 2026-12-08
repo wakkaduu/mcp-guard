@@ -10,12 +10,14 @@ export const LockedToolEntrySchema = z.object({
   descriptionSha256: Sha256HexSchema,
   inputSchemaSha256: Sha256HexSchema,
   annotationsSha256: Sha256HexSchema.optional(),
+  hasHiddenUnicode: z.boolean().optional(),
   approvedAt: z.string().datetime(),
 });
 export type LockedToolEntry = z.infer<typeof LockedToolEntrySchema>;
 
 export const LockedServerEntrySchema = z.object({
   serverId: z.string().min(1),
+  manifestSha256: Sha256HexSchema.optional(),
   command: z.string().optional(),
   args: z.array(z.string()).optional(),
   url: z.string().url().optional(),

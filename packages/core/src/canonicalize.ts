@@ -3,12 +3,13 @@ import type { McpTool } from './schemas/mcp.js';
 
 /**
  * Hidden / dangerous Unicode code points checked BEFORE NFC normalization:
+ * - Soft hyphen (U+00AD)
  * - Zero-width & format characters (U+200B..U+200F, U+FEFF, U+2060..U+2064)
  * - Bidirectional override/isolate controls (U+202A..U+202E, U+2066..U+2069)
  * - Unicode Tags block (U+E0000..U+E007F) used in invisible prompt injection
  */
 const HIDDEN_UNICODE_REGEX =
-  /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]|\uDB40[\uDC00-\uDC7F]/gu;
+  /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]|\uDB40[\uDC00-\uDC7F]/gu;
 
 export interface HiddenCharMatch {
   path: string;
@@ -18,8 +19,15 @@ export interface HiddenCharMatch {
 export interface CanonicalizationResult {
   canonicalJson: string;
   sha256: string;
+  descriptionSha256: string;
+  inputSchemaSha256: string;
+  annotationsSha256?: string;
   hiddenCharsDetected: HiddenCharMatch[];
   wasNfcNormalized: boolean;
+}
+
+function sha256Hex(input: string): string {
+  return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
 function inspectAndNormalizeString(
@@ -44,11 +52,11 @@ function inspectAndNormalizeString(
   return normalized;
 }
 
-function canonicalizeValue(
+export function canonicalizeArbitraryValue(
   value: unknown,
-  path: string,
-  hiddenChars: HiddenCharMatch[],
-  nfcState: { changed: boolean },
+  path = '$',
+  hiddenChars: HiddenCharMatch[] = [],
+  nfcState: { changed: boolean } = { changed: false },
 ): unknown {
   if (value === null || typeof value === 'boolean' || typeof value === 'number') {
     if (typeof value === 'number' && !Number.isFinite(value)) {
@@ -63,7 +71,7 @@ function canonicalizeValue(
 
   if (Array.isArray(value)) {
     return value.map((item, idx) =>
-      canonicalizeValue(item, `${path}[${idx}]`, hiddenChars, nfcState),
+      canonicalizeArbitraryValue(item, `${path}[${idx}]`, hiddenChars, nfcState),
     );
   }
 
@@ -77,7 +85,12 @@ function canonicalizeValue(
         continue;
       }
       const normalizedKey = inspectAndNormalizeString(key, `${path}.${key}`, hiddenChars, nfcState);
-      result[normalizedKey] = canonicalizeValue(val, `${path}.${normalizedKey}`, hiddenChars, nfcState);
+      result[normalizedKey] = canonicalizeArbitraryValue(
+        val,
+        `${path}.${normalizedKey}`,
+        hiddenChars,
+        nfcState,
+      );
     }
     return result;
   }
@@ -87,10 +100,10 @@ function canonicalizeValue(
 
 /**
  * Produces a deterministic, key-order-independent canonical JSON representation
- * and SHA-256 digest for an MCP tool definition.
+ * and SHA-256 digests for an MCP tool definition and its sub-fields.
  *
  * Order of operations:
- * 1. Raw hidden-character inspection (zero-width, bidi controls, tag characters).
+ * 1. Raw hidden-character inspection (soft hyphen, zero-width, bidi controls, tag characters).
  * 2. UTF-8 NFC normalization check on all strings and object keys.
  * 3. Recursive lexicographical sorting of object keys (omitting undefined fields).
  * 4. Stable JSON serialization and lowercase hex SHA-256 hashing.
@@ -99,23 +112,54 @@ export function canonicalizeToolDefinition(tool: McpTool): CanonicalizationResul
   const hiddenCharsDetected: HiddenCharMatch[] = [];
   const nfcState = { changed: false };
 
-  const normalizedTool: Record<string, unknown> = {
-    name: tool.name,
-    description: tool.description ?? '',
-    inputSchema: tool.inputSchema,
-  };
+  const normalizedName = inspectAndNormalizeString(
+    tool.name,
+    '$.name',
+    hiddenCharsDetected,
+    nfcState,
+  );
+  const normalizedDescription = inspectAndNormalizeString(
+    tool.description ?? '',
+    '$.description',
+    hiddenCharsDetected,
+    nfcState,
+  );
+  const canonicalInputSchema = canonicalizeArbitraryValue(
+    tool.inputSchema,
+    '$.inputSchema',
+    hiddenCharsDetected,
+    nfcState,
+  );
+
+  const canonicalObj: Record<string, unknown> = {};
+  let annotationsSha256: string | undefined;
 
   if (tool.annotations !== undefined) {
-    normalizedTool.annotations = tool.annotations;
+    const canonicalAnnotations = canonicalizeArbitraryValue(
+      tool.annotations,
+      '$.annotations',
+      hiddenCharsDetected,
+      nfcState,
+    );
+    canonicalObj.annotations = canonicalAnnotations;
+    annotationsSha256 = sha256Hex(JSON.stringify(canonicalAnnotations));
   }
 
-  const canonicalObj = canonicalizeValue(normalizedTool, '$', hiddenCharsDetected, nfcState);
+  canonicalObj.description = normalizedDescription;
+  canonicalObj.inputSchema = canonicalInputSchema;
+  canonicalObj.name = normalizedName;
+
   const canonicalJson = JSON.stringify(canonicalObj);
-  const sha256 = createHash('sha256').update(canonicalJson, 'utf8').digest('hex');
+  const sha256 = sha256Hex(canonicalJson);
+  const descriptionSha256 = sha256Hex(JSON.stringify(normalizedDescription));
+  const inputSchemaSha256 = sha256Hex(JSON.stringify(canonicalInputSchema));
 
   return {
     canonicalJson,
     sha256,
+    descriptionSha256,
+    inputSchemaSha256,
+    ...(annotationsSha256 !== undefined ? { annotationsSha256 } : {}),
     hiddenCharsDetected,
     wasNfcNormalized: nfcState.changed,
   };
