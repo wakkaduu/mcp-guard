@@ -155,3 +155,45 @@ test.describe('Gate 4B — MCP-Guard Security Workbench E2E', () => {
     expect(consoleErrors).toEqual([]);
   });
 });
+
+test.describe('Gate 4C — WAF-safe inspect envelope', () => {
+  test('sends /api/inspect as base64 { encodedPayload } and surfaces an upstream non-JSON 403 instead of a stale ruling', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+    const specimens = page.getByRole('navigation', { name: 'Specimens' });
+    const specimenPane = page.locator('section[aria-labelledby="specimen-title"]');
+    const rulingPane = page.getByRole('region', { name: 'Ruling' });
+    const inspectButton = specimenPane.getByRole('button', { name: /^Inspect/ });
+    await expect(rulingPane.getByRole('article', { name: 'Verdict BLOCK' })).toBeVisible();
+
+    // 1. The real request body carries no attack strings, yet the server still blocks it.
+    await specimens.getByRole('button', { name: /tools\/call Firewall/ }).click();
+    const requestPromise = page.waitForRequest((req) => req.url().endsWith('/api/inspect') && req.method() === 'POST');
+    await inspectButton.click();
+    const sent = (await requestPromise).postData() ?? '';
+    expect(Object.keys(JSON.parse(sent) as object)).toEqual(['encodedPayload']);
+    expect(sent).not.toMatch(/passwd|curl|AKIA|gsk_/);
+    await expect(rulingPane.getByRole('article', { name: 'Verdict BLOCK' })).toContainText('Path traversal');
+
+    // 2. An edge WAF HTML 403 is reported clearly; the earlier ruling is labelled as such.
+    await page.route('**/api/inspect', (route) =>
+      route.fulfill({ status: 403, contentType: 'text/html', body: '<!DOCTYPE html><title>Blocked</title>' }),
+    );
+    await specimens.getByRole('button', { name: /Clean Baseline/ }).click();
+    await inspectButton.click();
+    await expect(specimenPane.getByRole('alert')).toContainText('HTTP 403');
+    await expect(specimenPane.getByRole('alert')).toContainText('upstream proxy or firewall');
+    await expect(rulingPane.getByText('Inspection failed — no new ruling.')).toBeVisible();
+    await expect(rulingPane.getByText('The ruling below is from an earlier inspection.')).toBeVisible();
+
+    await page.unroute('**/api/inspect');
+    await rulingPane.getByRole('button', { name: 'Retry' }).click();
+    await expect(rulingPane.getByRole('article', { name: 'Verdict ALLOW' })).toBeVisible();
+    await expect(rulingPane.getByText('Inspection failed — no new ruling.')).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
+});

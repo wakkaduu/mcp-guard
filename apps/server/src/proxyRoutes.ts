@@ -24,6 +24,7 @@ import {
   DEFAULT_MAX_UPSTREAM_BODY_BYTES,
   readBoundedBodyText,
 } from './bodyLimit.js';
+import { decodeInspectBody } from './inspectEnvelope.js';
 import { createInspectedSseStream, primeReadableStream } from './sseParser.js';
 import {
   DEFAULT_UPSTREAM_TIMEOUT_MS,
@@ -695,18 +696,15 @@ export function createProxyRoutes(config: ProxyRoutesConfig): Hono {
       return c.json({ error: 'Payload Too Large', maxBytes: bodyRead.maxBytes }, 413);
     }
 
-    let parsedBody: unknown;
-    try {
-      parsedBody = JSON.parse(bodyRead.text) as unknown;
-    } catch {
-      return c.json({ error: 'Invalid JSON request body' }, 400);
+    // Raw `{ serverId, payload, ... }` or WAF-safe `{ encodedPayload: base64(JSON) }`.
+    const decoded = decodeInspectBody(bodyRead.text, maxBodyBytes);
+    if (!decoded.ok) {
+      return decoded.status === 413
+        ? c.json({ error: decoded.error, maxBytes: decoded.maxBytes }, 413)
+        : c.json({ error: decoded.error }, 400);
     }
 
-    if (typeof parsedBody !== 'object' || parsedBody === null || Array.isArray(parsedBody)) {
-      return c.json({ error: 'Expected JSON object with { payload, ... }' }, 400);
-    }
-
-    const reqObj = parsedBody as Record<string, unknown>;
+    const reqObj = decoded.body;
     if (!Object.hasOwn(reqObj, 'payload')) {
       return c.json({ error: 'Missing required "payload" property' }, 400);
     }

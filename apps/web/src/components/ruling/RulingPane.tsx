@@ -8,6 +8,7 @@ import { PaneHeader } from '../ui/PaneHeader';
 import { ProgressLine } from '../ui/ProgressLine';
 import { FindingList } from './FindingList';
 import { LockfileDiff } from './LockfileDiff';
+import { RunErrorNotice } from './RunErrorNotice';
 import { StaleNotice } from './StaleNotice';
 import { VerdictCard } from './VerdictCard';
 
@@ -33,12 +34,16 @@ export function RulingPane({ session, layout, className = '' }: { session: Inspe
       <ProgressLine active={running} label="Inspection in progress" />
 
       {!ruling ? (
-        <p className="m-4 rounded-sm border border-dashed border-line-strong px-4 py-6 text-[13px] text-muted">
-          {running ? 'Inspecting the specimen…' : 'Press Inspect, or pick a Wire Log event.'}
-        </p>
+        <div className="flex flex-col gap-3 p-4">
+          <RunErrorNotice session={session} hasRuling={false} />
+          <p className="rounded-sm border border-dashed border-line-strong px-4 py-6 text-[13px] text-muted">
+            {running ? 'Inspecting the specimen…' : 'Press Inspect, or pick a Wire Log event.'}
+          </p>
+        </div>
       ) : (
         <div className={`flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 transition-opacity ${running ? 'opacity-60' : ''}`}>
-          <StaleNotice session={session} />
+          <RunErrorNotice session={session} hasRuling />
+          {run.status !== 'error' && <StaleNotice session={session} />}
           <div aria-live="polite">
             <VerdictCard ruling={ruling} />
           </div>

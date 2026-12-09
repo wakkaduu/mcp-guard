@@ -5,7 +5,29 @@ import type { McpTool } from '../schemas/mcp.js';
 import { redactSecrets } from '../secretPatterns.js';
 
 export const DEFAULT_GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
-export const DEFAULT_GROQ_MODEL = 'llama-3.1-8b-instant';
+export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-20b';
+/**
+ * Output-token ceiling for Groq. `openai/gpt-oss-*` are reasoning models whose hidden reasoning
+ * tokens count against this budget, so it must leave ample room for the JSON verdict.
+ */
+export const GROQ_MAX_COMPLETION_TOKENS = 1024;
+
+/** Resolves the Groq model: explicit option, then `GROQ_MODEL`, then {@link DEFAULT_GROQ_MODEL}. */
+export function resolveGroqModel(
+  explicit?: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  for (const candidate of [explicit, env['GROQ_MODEL']]) {
+    const trimmed = candidate?.trim();
+    if (trimmed) return trimmed;
+  }
+  return DEFAULT_GROQ_MODEL;
+}
+
+/** Groq reasoning models (gpt-oss, qwen3) accept `reasoning_effort`; others reject it. */
+function groqSupportsReasoningEffort(model: string): boolean {
+  return /^openai\/gpt-oss-|^qwen\/qwen3/i.test(model);
+}
 export const DEFAULT_CLOUDFLARE_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 export const DEFAULT_SEMANTIC_TIMEOUT_MS = 4_000;
 export const DEFAULT_SEMANTIC_CACHE_SIZE = 500;
@@ -471,7 +493,7 @@ export class SemanticClassifier {
     const cfToken = options.cloudflareApiToken ?? process.env.CLOUDFLARE_API_TOKEN;
 
     this.groqApiKey = groqKey && groqKey.trim().length > 0 ? groqKey.trim() : undefined;
-    this.groqModel = options.groqModel ?? DEFAULT_GROQ_MODEL;
+    this.groqModel = resolveGroqModel(options.groqModel);
     this.groqEndpoint = options.groqEndpoint ?? DEFAULT_GROQ_ENDPOINT;
 
     this.cloudflareAccountId =
@@ -638,7 +660,8 @@ export class SemanticClassifier {
         body: JSON.stringify({
           model: this.groqModel,
           temperature: 0,
-          max_tokens: 256,
+          max_completion_tokens: GROQ_MAX_COMPLETION_TOKENS,
+          ...(groqSupportsReasoningEffort(this.groqModel) ? { reasoning_effort: 'low' } : {}),
           response_format: { type: 'json_object' },
           messages: [
             { role: 'system', content: systemPrompt },

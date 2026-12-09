@@ -246,6 +246,30 @@ function parseVerdictHeader(raw: string | null): Verdict | null {
   return null;
 }
 
+function describeUpstreamFailure(status: number, fallbackLabel: string): string {
+  if (status === 403) {
+    return 'Blocked before reaching MCP-Guard — an upstream proxy or firewall rejected the request';
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return 'MCP-Guard server is unreachable or still starting — the gateway returned an error page';
+  }
+  return `${fallbackLabel} — the server returned a non-JSON error page`;
+}
+
+/**
+ * Base64 of the UTF-8 JSON request. Sent as `{ encodedPayload }` so edge WAFs do not reject
+ * attack specimens (path traversal, shell injection, secrets) before MCP-Guard inspects them.
+ */
+export function encodeInspectEnvelope(request: InspectRequest): { encodedPayload: string } {
+  const bytes = new TextEncoder().encode(JSON.stringify(request));
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return { encodedPayload: btoa(binary) };
+}
+
 async function throwForFailedResponse(res: Response, fallbackLabel: string): Promise<never> {
   let message = `${fallbackLabel} (HTTP ${res.status})`;
   let code: string | undefined;
@@ -257,6 +281,15 @@ async function throwForFailedResponse(res: Response, fallbackLabel: string): Pro
     if (Number.isFinite(parsed) && parsed > 0) {
       retryAfterSec = parsed;
     }
+  }
+
+  const contentType = res.headers.get('content-type') ?? '';
+  if (!/\bjson\b/i.test(contentType)) {
+    // e.g. an edge WAF / load balancer HTML page: MCP-Guard never saw the request.
+    throw new ApiHttpError(describeUpstreamFailure(res.status, fallbackLabel), res.status, {
+      code: 'UPSTREAM_NON_JSON',
+      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+    });
   }
 
   try {
@@ -302,7 +335,7 @@ export async function inspectPayload(
       'content-type': 'application/json',
       accept: 'application/json',
     },
-    body: JSON.stringify(request),
+    body: JSON.stringify(encodeInspectEnvelope(request)),
     ...(signal ? { signal } : {}),
   });
 

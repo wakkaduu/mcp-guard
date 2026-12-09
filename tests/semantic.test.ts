@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   McpGuardEngine,
   McpProxyInterceptor,
+  DEFAULT_GROQ_MODEL,
   SemanticClassifier,
   createLockfile,
+  resolveGroqModel,
   type InspectionResult,
   type McpTool,
 } from '@mcp-guard/core';
@@ -599,5 +601,37 @@ describe('Gate 3.5 — Layer 2 hardening (budgets, de-dup, input budget, parsing
     expect(res.verdict).toBe('WARN');
     expect(res.semantic?.reason).toBe('layer1_high_severity');
     expect(fetchCalls).toBe(0);
+  });
+});
+
+describe('Groq model selection (gpt-oss reasoning model)', () => {
+  it('defaults to openai/gpt-oss-20b and honours an explicit option or GROQ_MODEL override', () => {
+    expect(DEFAULT_GROQ_MODEL).toBe('openai/gpt-oss-20b');
+    expect(resolveGroqModel(undefined, {})).toBe('openai/gpt-oss-20b');
+    expect(resolveGroqModel(undefined, { GROQ_MODEL: '  openai/gpt-oss-120b ' })).toBe('openai/gpt-oss-120b');
+    expect(resolveGroqModel('custom-model', { GROQ_MODEL: 'ignored' })).toBe('custom-model');
+    expect(resolveGroqModel('   ', { GROQ_MODEL: '' })).toBe('openai/gpt-oss-20b');
+  });
+
+  it('gives reasoning models output headroom and low reasoning effort; omits reasoning_effort for other models', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchFn: typeof fetch = async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return makeGroqJsonResponse({ malicious: true, confidence: 0.9, category: 'TOOL_POISONING_MCP03', rationale: 'coercive credential collection' });
+    };
+
+    const reasoning = new SemanticClassifier({ groqApiKey: 'gsk_mock', groqModel: DEFAULT_GROQ_MODEL, fetchFn });
+    expect(reasoning.getStatus().providers.groq.model).toBe('openai/gpt-oss-20b');
+    await new McpGuardEngine({ semanticClassifier: reasoning }).inspectToolsListAsync('srv', [SUBTLE_COERCION_TOOL]);
+
+    const legacy = new SemanticClassifier({ groqApiKey: 'gsk_mock', groqModel: 'llama-3.3-70b-versatile', fetchFn });
+    await new McpGuardEngine({ semanticClassifier: legacy }).inspectToolsListAsync('srv', [SUBTLE_COERCION_TOOL]);
+
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toMatchObject({ model: 'openai/gpt-oss-20b', reasoning_effort: 'low' });
+    expect(Number(bodies[0]!['max_completion_tokens'])).toBeGreaterThanOrEqual(512);
+    expect(bodies[0]).not.toHaveProperty('max_tokens');
+    expect(bodies[1]).toMatchObject({ model: 'llama-3.3-70b-versatile' });
+    expect(bodies[1]).not.toHaveProperty('reasoning_effort');
   });
 });

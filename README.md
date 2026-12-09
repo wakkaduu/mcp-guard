@@ -117,7 +117,8 @@ docker run --rm -p 8080:8080 \
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `PORT` | No | `8080` | HTTP server bind port for the proxy, REST API, SSE stream, and Web Workbench. |
-| `GROQ_API_KEY` | No | `""` | Primary Layer 2 semantic triage key (`llama-3.1-8b-instant`). Unset = L1-only mode. |
+| `GROQ_API_KEY` | No | `""` | Primary Layer 2 semantic triage key. Unset = L1-only mode. |
+| `GROQ_MODEL` | No | `openai/gpt-oss-20b` | Groq chat model for Layer 2 triage. Reasoning models (`openai/gpt-oss-*`) run with `reasoning_effort: "low"`. |
 | `CLOUDFLARE_ACCOUNT_ID` | No | `""` | Secondary Layer 2 fallback account ID for Cloudflare Workers AI. |
 | `CLOUDFLARE_API_TOKEN` | No | `""` | Secondary Layer 2 fallback API token for Cloudflare Workers AI (`@cf/meta/llama-3.1-8b-instruct`). |
 | `ADMIN_TOKEN` | No | `""` | Optional Bearer token protecting `POST /api/audit/clear` (returns `401` when set and mismatched). |

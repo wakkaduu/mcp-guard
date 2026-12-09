@@ -7,6 +7,7 @@ import {
   McpGuardEngine,
   McpProxyInterceptor,
   SemanticClassifier,
+  resolveGroqModel,
   type EngineMode,
   type McpLockfileV1,
   type SemanticClassifierStatus,
@@ -75,7 +76,7 @@ export function createApp(optionsOrWebDistDir?: string | CreateAppOptions): Hono
   const semanticClassifier =
     options.semanticClassifier ??
     options.engine?.semanticClassifier ??
-    new SemanticClassifier();
+    new SemanticClassifier({ groqModel: resolveGroqModel(process.env['GROQ_MODEL']) });
   const engine =
     options.engine ??
     new McpGuardEngine({
