@@ -82,46 +82,49 @@ export function CliDrawer({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-ink/20" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex justify-end bg-ink/30" onClick={onClose}>
       <aside
         id="cli-drawer"
         role="dialog"
         aria-modal="true"
         aria-labelledby="cli-drawer-title"
         onClick={(e) => e.stopPropagation()}
-        className="flex h-full w-full max-w-[560px] flex-col border-l border-ink bg-pane"
+        className="flex h-full w-full max-w-[580px] flex-col border-l border-line bg-pane"
       >
-        <div className="flex h-10 shrink-0 items-center justify-between border-b border-line pl-5">
-          <h2 id="cli-drawer-title" className="label-caps text-ink">
-            CLI &amp; Proxy
-          </h2>
+        <div className="flex h-11 shrink-0 items-center justify-between border-b border-line pl-5">
+          <div>
+            <h2 id="cli-drawer-title" className="text-[14px] font-semibold">
+              CLI &amp; Proxy
+            </h2>
+          </div>
           <button
             ref={closeRef}
             type="button"
             onClick={onClose}
-            className="h-full border-l border-line px-4 font-mono text-[11px] text-muted hover:bg-canvas hover:text-ink"
+            className="h-full border-l border-line px-4 text-[12px] font-medium text-muted hover:bg-sunken hover:text-ink"
           >
-            Close · Esc
+            Close <kbd className="ml-1 font-mono text-[11px]">Esc</kbd>
           </button>
         </div>
         <ol className="flex-1 divide-y divide-line overflow-y-auto">
           {SNIPPETS.map((s, i) => (
             <li key={s.id} className="px-5 py-4">
               <div className="flex items-baseline gap-3">
-                <span className="font-mono text-[11px] text-muted tabular-nums">0{i + 1}</span>
+                <span className="font-mono text-[12px] text-muted tabular-nums">0{i + 1}</span>
                 <div className="min-w-0 flex-1">
                   <h3 className="text-[13px] font-semibold">{s.label}</h3>
-                  <p className="text-[12px] text-muted">{s.note}</p>
+                  <p className="text-[12.5px] text-muted">{s.note}</p>
                 </div>
                 <button
                   type="button"
                   onClick={() => void copy(s.id, s.code)}
-                  className="rounded-xs border border-line px-2 py-0.5 font-mono text-[11px] hover:border-ink"
+                  aria-live="polite"
+                  className="inline-flex h-7 items-center rounded-xs border border-line px-2.5 text-[12px] font-medium hover:border-ink"
                 >
-                  {copied === s.id ? 'Copied' : 'Copy'}
+                  {copied === s.id ? 'Copied ✓' : 'Copy'}
                 </button>
               </div>
-              <pre className="mt-3 overflow-x-auto rounded-xs border border-line bg-canvas p-3 font-mono text-[11.5px] leading-relaxed">
+              <pre className="code-well on-dark mt-3 overflow-x-auto rounded-xs bg-code p-3 font-mono text-[12px] leading-relaxed text-code-text">
                 {s.code}
               </pre>
             </li>

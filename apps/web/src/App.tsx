@@ -1,59 +1,36 @@
-import { useCallback, useEffect, useState } from 'react';
-import { CliDrawer } from './components/CliDrawer';
-import { RulingPane } from './components/RulingPane';
-import { SpecimenIndex } from './components/SpecimenIndex';
-import { SpecimenPane } from './components/SpecimenPane';
-import { TopRail } from './components/TopRail';
-import { WireLog } from './components/WireLog';
-import { AuditStreamController } from './domain/AuditStreamController';
-import { HealthMonitor } from './domain/HealthMonitor';
-import { InspectionSession } from './domain/InspectionSession';
+import { useCallback, useState } from 'react';
+import { RulingPane } from './components/ruling/RulingPane';
+import { CliDrawer } from './components/shell/CliDrawer';
+import { TopRail } from './components/shell/TopRail';
+import { WorkbenchGrid } from './components/shell/WorkbenchGrid';
+import { SpecimenIndex } from './components/specimen/SpecimenIndex';
+import { SpecimenPane } from './components/specimen/SpecimenPane';
+import { WireLog } from './components/wire/WireLog';
+import { useWorkbench } from './hooks/useWorkbench';
 
-/**
- * OOUX layout. Objects: Specimen (centre), Ruling (right), Wire events (left, below
- * the specimen index). On desktop the grid fills the viewport and each pane scrolls
- * on its own; on mobile panes stack as Specimens → Specimen → Ruling → Wire Log.
- */
+/** Page composition only. State lives in `src/domain`, view logic in `src/presenters`. */
 export function App() {
-  const [health] = useState(() => new HealthMonitor());
-  const [audit] = useState(() => new AuditStreamController());
-  const [session] = useState(
-    () =>
-      new InspectionSession({
-        initialPresetId: 'unicode-tag-smuggling',
-        onRuling: () => {
-          void health.refresh();
-          // The SSE stream may still be connecting on first load; reconcile the Wire Log.
-          void audit.hydrate();
-        },
-      }),
-  );
+  const { health, audit, session, layout } = useWorkbench();
   const [cliOpen, setCliOpen] = useState(false);
-
-  useEffect(() => {
-    health.start();
-    audit.start();
-    session.bootstrap();
-    return () => {
-      health.stop();
-      audit.stop();
-    };
-  }, [health, audit, session]);
-
   const closeCli = useCallback(() => setCliOpen(false), []);
   const toggleCli = useCallback(() => setCliOpen((o) => !o), []);
 
   return (
     <div className="flex min-h-screen flex-col lg:h-screen lg:overflow-hidden">
+      <a
+        href="#specimen-editor"
+        className="sr-only z-50 rounded-sm bg-ink px-3 py-2 text-[13px] font-semibold text-pane focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
+      >
+        Skip to specimen editor
+      </a>
       <TopRail health={health} audit={audit} cliOpen={cliOpen} onToggleCli={toggleCli} />
-
-      <main className="grid flex-1 grid-cols-1 gap-px bg-line lg:min-h-0 lg:grid-cols-[272px_minmax(0,1fr)_minmax(400px,0.85fr)] lg:grid-rows-[auto_minmax(0,1fr)]">
-        <SpecimenIndex session={session} className="lg:col-start-1 lg:row-start-1" />
-        <SpecimenPane session={session} className="lg:col-start-2 lg:row-span-2 lg:row-start-1" />
-        <RulingPane session={session} className="lg:col-start-3 lg:row-span-2 lg:row-start-1" />
-        <WireLog audit={audit} session={session} className="max-h-[60vh] lg:col-start-1 lg:row-start-2 lg:max-h-none" />
-      </main>
-
+      <WorkbenchGrid
+        layout={layout}
+        leftTop={(c) => <SpecimenIndex session={session} layout={layout} className={c} />}
+        center={(c) => <SpecimenPane session={session} className={c} />}
+        right={(c) => <RulingPane session={session} layout={layout} className={c} />}
+        leftBottom={(c) => <WireLog audit={audit} session={session} className={c} />}
+      />
       {cliOpen && <CliDrawer onClose={closeCli} />}
     </div>
   );

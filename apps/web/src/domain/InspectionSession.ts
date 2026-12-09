@@ -50,8 +50,18 @@ export interface WireOrigin {
   readonly toolName: string | null;
 }
 
+/** What an inspection ruling was computed from, used to flag stale rulings. */
+export interface RulingBasis {
+  readonly presetId: string;
+  readonly text: string;
+  readonly mode: EngineMode;
+  readonly enableSemantic: boolean;
+}
+
 /** The engine's decision about a specimen or a recorded wire event. */
 export interface Ruling {
+  /** Monotonic per session; changes whenever a new ruling is loaded. */
+  readonly id: number;
   readonly source: 'inspection' | 'wire';
   readonly verdict: Verdict;
   readonly blocked: boolean;
@@ -65,7 +75,17 @@ export interface Ruling {
   readonly semantic: SemanticInspectionMetadata | null;
   readonly specimenTitle: string | null;
   readonly wire: WireOrigin | null;
+  readonly basis: RulingBasis | null;
 }
+
+export type SyntaxState = { readonly ok: true } | { readonly ok: false; readonly message: string };
+
+/**
+ * `current`: the ruling matches the editor. `edited`: same specimen, but text or
+ * options changed since. `other`: a different specimen is open. `wire`: the ruling
+ * came from the Wire Log and is not tied to the editor.
+ */
+export type RulingFreshness = 'current' | 'edited' | 'other' | 'wire';
 
 export type RunState =
   | { readonly status: 'idle' }
@@ -75,6 +95,7 @@ export type RunState =
 export interface InspectionSnapshot {
   readonly specimen: Specimen;
   readonly hidden: HiddenUnicodeScan;
+  readonly syntax: SyntaxState;
   readonly run: RunState;
   readonly ruling: Ruling | null;
   readonly selectedWireEventId: string | null;
@@ -101,6 +122,7 @@ export class InspectionSession extends Store<InspectionSnapshot> {
   readonly #onRuling: ((ruling: Ruling) => void) | undefined;
   #inflight: AbortController | null = null;
   #bootstrapped = false;
+  #rulingSeq = 0;
 
   constructor(options: InspectionSessionOptions = {}) {
     const presets = options.presets ?? PLAYGROUND_SCENARIOS;
@@ -111,6 +133,7 @@ export class InspectionSession extends Store<InspectionSnapshot> {
     super({
       specimen,
       hidden: scan(specimen.text),
+      syntax: checkSyntax(specimen.text),
       run: IDLE,
       ruling: null,
       selectedWireEventId: null,
@@ -129,7 +152,12 @@ export class InspectionSession extends Store<InspectionSnapshot> {
     if (!preset) return;
     const { mode, enableSemantic } = this.state.specimen;
     const specimen = specimenFromPreset(preset, mode, enableSemantic);
-    this.setState({ specimen, hidden: scan(specimen.text), run: this.#settledRun() });
+    this.setState({
+      specimen,
+      hidden: scan(specimen.text),
+      syntax: checkSyntax(specimen.text),
+      run: this.#settledRun(),
+    });
   }
 
   editText(text: string): void {
@@ -137,6 +165,7 @@ export class InspectionSession extends Store<InspectionSnapshot> {
       ...prev,
       specimen: { ...prev.specimen, text },
       hidden: scan(text),
+      syntax: checkSyntax(text),
       run: prev.run.status === 'error' ? IDLE : prev.run,
     }));
   }
@@ -191,6 +220,7 @@ export class InspectionSession extends Store<InspectionSnapshot> {
       if (controller.signal.aborted) return;
       const { result } = envelope;
       const ruling: Ruling = {
+        id: ++this.#rulingSeq,
         source: 'inspection',
         verdict: result.verdict,
         blocked: result.verdict === 'BLOCK' && result.mode === 'enforce',
@@ -204,6 +234,12 @@ export class InspectionSession extends Store<InspectionSnapshot> {
         semantic: result.semantic ?? null,
         specimenTitle: specimen.title,
         wire: null,
+        basis: {
+          presetId: specimen.presetId,
+          text: specimen.text,
+          mode: specimen.mode,
+          enableSemantic: specimen.enableSemantic,
+        },
       };
       this.setState({ ruling, run: IDLE, selectedWireEventId: null });
       this.#onRuling?.(ruling);
@@ -240,6 +276,7 @@ export class InspectionSession extends Store<InspectionSnapshot> {
   /** Loads a recorded audit event's ruling into the Ruling pane. */
   selectWireEvent(event: AuditEvent): void {
     const ruling: Ruling = {
+      id: ++this.#rulingSeq,
       source: 'wire',
       verdict: event.verdict,
       blocked: event.blocked,
@@ -260,12 +297,35 @@ export class InspectionSession extends Store<InspectionSnapshot> {
         method: event.method,
         toolName: event.toolName ?? null,
       },
+      basis: null,
     };
     this.setState({ ruling, selectedWireEventId: event.id });
   }
 
   #settledRun(): RunState {
     return this.state.run.status === 'running' ? this.state.run : IDLE;
+  }
+}
+
+/** Whether the active ruling still describes what is in the editor. */
+export function rulingFreshness(snapshot: InspectionSnapshot): RulingFreshness | null {
+  const { ruling, specimen } = snapshot;
+  if (!ruling) return null;
+  if (!ruling.basis) return 'wire';
+  if (ruling.basis.presetId !== specimen.presetId) return 'other';
+  const same =
+    ruling.basis.text === specimen.text &&
+    ruling.basis.mode === specimen.mode &&
+    ruling.basis.enableSemantic === specimen.enableSemantic;
+  return same ? 'current' : 'edited';
+}
+
+function checkSyntax(text: string): SyntaxState {
+  try {
+    JSON.parse(text);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, message: errorMessage(err, 'Invalid JSON') };
   }
 }
 
